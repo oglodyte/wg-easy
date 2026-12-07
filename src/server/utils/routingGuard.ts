@@ -1,7 +1,13 @@
+import { isDeepStrictEqual } from 'node:util';
 import { createHash } from 'node:crypto';
 
 import { normalizeCidr, parseCidr } from 'cidr-tools';
 
+import {
+  matches,
+  NativeRouting,
+  NativeTableBuilder,
+} from '#server/utils/nativeRouting';
 import { execFile } from '#server/utils/cmd';
 import { POLICY_LIMITS } from '#server/utils/routingPolicy';
 import { InterfaceNameSchema } from '#shared/utils/schemas';
@@ -39,9 +45,12 @@ function cidr(value: string) {
     throw new RoutingGuardError('invalid_scope');
   }
 }
-function normalized(scope: RoutingGuardScope): RoutingGuardScope {
-  const source = cidr(scope.source);
-  const destination = cidr(scope.destination);
+function normalized(
+  scope: RoutingGuardScope,
+  normalize = cidr
+): RoutingGuardScope {
+  const source = normalize(scope.source);
+  const destination = normalize(scope.destination);
   const sourceRange = parseCidr(source),
     destinationRange = parseCidr(destination);
   if (
@@ -63,12 +72,32 @@ function normalized(scope: RoutingGuardScope): RoutingGuardScope {
     : undefined;
   if (input?.success === false || output?.success === false)
     throw new RoutingGuardError('invalid_scope');
+  let region: RoutingGuardScope['region'];
+  if (scope.region) {
+    const { field, additional } = scope.region;
+    if (
+      !['source', 'destination'].includes(field) ||
+      sourceRange.version !== 4 ||
+      additional.length > 20256
+    )
+      throw new RoutingGuardError('invalid_scope');
+    const first = field === 'source' ? source : destination;
+    const all = [first, ...additional.map(normalize)];
+    if (
+      all.some((p) => p.includes(':')) ||
+      new Set(all).size !== all.length ||
+      all.some((p, i) => i > 0 && all[i - 1]! >= p)
+    )
+      throw new RoutingGuardError('invalid_scope');
+    region = { field, additional: all.slice(1) };
+  }
   return {
     direction: scope.direction,
     ...(input?.success ? { inputInterface: input.data } : {}),
     ...(output?.success ? { outputInterface: output.data } : {}),
     source,
     destination,
+    ...(region ? { region } : {}),
   };
 }
 function intersects(left: string, right: string) {
@@ -85,20 +114,36 @@ function scopesIntersect(a: RoutingGuardScope, b: RoutingGuardScope) {
     (!a.outputInterface ||
       !b.outputInterface ||
       a.outputInterface === b.outputInterface) &&
-    intersects(a.source, b.source) &&
-    intersects(a.destination, b.destination)
+    (a.region?.field === 'source'
+      ? [a.source, ...a.region.additional].some((s) => intersects(s, b.source))
+      : intersects(a.source, b.source)) &&
+    (a.region?.field === 'destination'
+      ? [a.destination, ...a.region.additional].some((d) =>
+          intersects(d, b.destination)
+        )
+      : intersects(a.destination, b.destination))
   );
 }
 
 /** Callers supply the observed independent management/control paths explicitly. */
+const immutableGuards = new WeakSet<RoutingGuardPlan>();
 export function buildRoutingGuard(
   scopes: readonly RoutingGuardScope[],
   { protectedPaths }: { protectedPaths: readonly RoutingGuardScope[] }
 ): RoutingGuardPlan {
-  const protectedScopes = protectedPaths.map(normalized);
+  const cache = new Map<string, string>();
+  const normalize = (p: string) => {
+    let result = cache.get(p);
+    if (result === undefined) {
+      result = cidr(p);
+      cache.set(p, result);
+    }
+    return result;
+  };
+  const protectedScopes = protectedPaths.map((p) => normalized(p, normalize));
   const unique = new Map<string, RoutingGuardScope>();
   for (const raw of scopes) {
-    const scope = normalized(raw);
+    const scope = normalized(raw, normalize);
     if (protectedScopes.some((path) => scopesIntersect(scope, path)))
       throw new RoutingGuardError('management_collision');
     unique.set(JSON.stringify(scope), scope);
@@ -111,18 +156,30 @@ export function buildRoutingGuard(
   const ordered = [...unique.entries()]
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([, scope]) => scope);
-  return {
+  const plan = {
     fingerprint: createHash('sha256')
       .update(JSON.stringify(ordered))
       .digest('hex'),
     scopes: ordered,
   };
+  for (const scope of ordered) {
+    if (scope.region) {
+      Object.freeze(scope.region.additional);
+      Object.freeze(scope.region);
+    }
+    Object.freeze(scope);
+  }
+  Object.freeze(ordered);
+  Object.freeze(plan);
+  immutableGuards.add(plan);
+  return plan;
 }
 function checked(plan: RoutingGuardPlan) {
+  if (immutableGuards.has(plan)) return plan;
   const canonical = buildRoutingGuard(plan.scopes, { protectedPaths: [] });
   if (
     plan.fingerprint !== canonical.fingerprint ||
-    JSON.stringify(plan.scopes) !== JSON.stringify(canonical.scopes)
+    !isDeepStrictEqual(plan.scopes, canonical.scopes)
   )
     throw new RoutingGuardError('invalid_manifest');
   return canonical;
@@ -136,13 +193,14 @@ export function routingGuardHasFamily(
 ) {
   return (
     plan !== null &&
-    (family === 4 ||
-      plan.scopes.some((s) => parseCidr(s.source).version === family))
+    (family === 4
+      ? !plan.scopes.length || plan.scopes.some((s) => !s.region)
+      : plan.scopes.some((s) => parseCidr(s.source).version === family))
   );
 }
 function hookRules(plan: RoutingGuardPlan, family: 4 | 6) {
   return plan.scopes
-    .filter((s) => parseCidr(s.source).version === family)
+    .filter((s) => !s.region && parseCidr(s.source).version === family)
     .map((scope) => {
       const args = [
         '-A',
@@ -265,7 +323,43 @@ export function routingGuardRestoreDocument(
   ].join('\n');
 }
 
-/** Inactive until the Phase 2 coordinator owns the whole guarded transition. */
+const nativeGuards = new WeakMap<RoutingGuardPlan, NativeTableBuilder>();
+function nativeGuard(plan: RoutingGuardPlan | null) {
+  if (plan && immutableGuards.has(plan) && nativeGuards.has(plan))
+    return nativeGuards.get(plan)!;
+  const scopes = plan?.scopes.filter((s) => s.region);
+  if (!scopes?.length) return null;
+  if (scopes.length > 128)
+    throw new RoutingGuardError('regional_guard_shape_budget');
+  const table = new NativeTableBuilder('wg_easy_region_guard');
+  for (const hook of ['input', 'forward', 'output'])
+    table.chain(hook, hook, -1);
+  for (const scope of scopes) {
+    const { field, additional } = scope.region!;
+    const expressions: unknown[] = [];
+    if (scope.inputInterface)
+      expressions.push(matches('iifname', scope.inputInterface));
+    if (scope.outputInterface)
+      expressions.push(matches('oifname', scope.outputInterface));
+    for (const axis of ['source', 'destination'] as const) {
+      const prefixes =
+        axis === field ? [scope[axis], ...additional] : [scope[axis]];
+      if (prefixes.length === 1 && prefixes[0] === '0.0.0.0/0') continue;
+      expressions.push(
+        matches(axis === 'source' ? 'saddr' : 'daddr', table.addSet(prefixes))
+      );
+    }
+    table.rule(scope.direction, [
+      ...expressions,
+      { counter: null },
+      { drop: null },
+    ]);
+  }
+  if (plan && immutableGuards.has(plan)) nativeGuards.set(plan, table);
+  return table;
+}
+
+/** One guard can carry native IPv4 interval rules and legacy IPv6 scopes. */
 export class RoutingGuard {
   constructor(private readonly run: Runner = execFile) {}
 
@@ -280,8 +374,15 @@ export class RoutingGuard {
     plan: RoutingGuardPlan | null,
     { families = this.families(plan) }: { families?: readonly (4 | 6)[] } = {}
   ) {
-    for (const family of families)
-      assertRoutingGuardState(await this.observe(family), plan, family);
+    const native = nativeGuard(plan);
+    await Promise.all([
+      ...(native
+        ? [new NativeRouting(this.run).verify(native.name, native)]
+        : []),
+      ...families.map(async (family) =>
+        assertRoutingGuardState(await this.observe(family), plan, family)
+      ),
+    ]);
   }
 
   private families(...plans: (RoutingGuardPlan | null)[]): (4 | 6)[] {
@@ -342,6 +443,7 @@ export class RoutingGuard {
     previous: RoutingGuardPlan | null
   ) {
     const documents = await this.prepareAll(target, previous);
+    await this.nativeChange(target, previous, true, false);
     return documents.find((d) => d.family === 4)?.document ?? null;
   }
 
@@ -362,6 +464,7 @@ export class RoutingGuard {
     previous: RoutingGuardPlan | null = null
   ) {
     const documents = await this.prepareAll(target, previous, true);
+    await this.nativeChange(target, previous, false, true);
     await this.write(documents);
     await this.verify(target, { families: this.families(target, previous) });
   }
@@ -380,11 +483,31 @@ export class RoutingGuard {
       );
   }
 
+  private async nativeChange(
+    target: RoutingGuardPlan | null,
+    previous: RoutingGuardPlan | null,
+    checkOnly: boolean,
+    repair: boolean
+  ) {
+    const before = nativeGuard(previous),
+      after = nativeGuard(target);
+    if (!before && !after) return;
+    const native = new NativeRouting(this.run);
+    await native.replace(
+      'wg_easy_region_guard',
+      after,
+      repair ? [before, after, null] : [before],
+      checkOnly
+    );
+  }
+
   private async replace(
     target: RoutingGuardPlan | null,
     previous: RoutingGuardPlan | null
   ) {
     const documents = await this.prepareAll(target, previous);
+    // During mixed-family transitions both guards are verified before peer or route writes.
+    await this.nativeChange(target, previous, false, false);
     await this.write(documents);
     // Failed observation keeps the guard in place; never silently undo it.
     await this.verify(target, { families: this.families(target, previous) });

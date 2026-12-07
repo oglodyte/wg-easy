@@ -20,6 +20,7 @@ let provider = nullObject as never as DBServiceType;
 connect()
   .then((db) => {
     provider = db;
+    db.regionalRefresh.start();
     WireGuard.Startup().catch((error) => {
       console.error('Managed interface startup failed:', error);
     });

@@ -195,6 +195,26 @@ function plan(
 }
 
 describe('Phase 6 routing execution', () => {
+  test('regional admission checks complete selectors and rules without a numeric table', () => {
+    const rule = {
+      priority: 22001,
+      table: 52001,
+      src: 'all',
+      fwmark: '0x54010000',
+      fwmask: '0xffff0000',
+      protocol: 186,
+    };
+    const read = (value: unknown) =>
+      routingExecutorTestExports.parseRules(JSON.stringify([value]), 4, true);
+    expect(read(rule)).toHaveLength(1);
+    expect(() => read({ ...rule, iif: 'lab0' })).toThrow(
+      'Unsupported policy rule'
+    );
+    expect(() =>
+      read({ ...rule, table: 'main', action: 'unreachable' })
+    ).toThrow('Unsupported policy rule');
+  });
+
   test('accepts absent roots only for an inactive bootstrap with verified ownership', async () => {
     const linux = new FakeLinuxRouting();
     const executor = new RoutingExecutor(linux.run);

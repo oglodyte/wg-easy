@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 
 import { parseCidr } from 'cidr-tools';
 
+import { regionalClassifier } from '#server/utils/nativeRouting';
 import {
   buildRoutingPlan,
   FWMARK_MASK,
@@ -53,7 +54,7 @@ export function renderRoutingPolicyLinux(
       '-m',
       'comment',
       '--comment',
-      `${ROUTING_OWNER_COMMENT} policy ${fingerprint} reset`,
+      `${ROUTING_OWNER_COMMENT} policy ${plan.regionalVersions ? 'regional' : fingerprint} reset`,
       '-j',
       'MARK',
       '--set-xmark',
@@ -74,8 +75,102 @@ export function renderRoutingPolicyLinux(
       'RETURN',
     ]);
 
+  if (plan.regionalZones) result.regionalZones = plan.regionalZones;
+  if (plan.regionalVersions) result.nativeClassifier = regionalClassifier(plan);
   const names = new Map<string, string>();
+  const slots = new Set(plan.groups.map((g) => g.routingSlot));
+  let nextFallbackSlot = 999;
   for (const program of plan.programs) {
+    if (program.branches.some((b) => byGroup.get(b.groupId)?.regional)) {
+      while (slots.has(nextFallbackSlot)) nextFallbackSlot--;
+      if (!nextFallbackSlot)
+        throw new PolicyValidationError('regional_fallback_slots_exhausted');
+      const slot = nextFallbackSlot--;
+      const fwmark = routingMarkForSlot(slot),
+        table = ROUTING_TABLE_BASE + slot;
+      for (const source of program.sources.filter((s) =>
+        upInterfaces.has(s.interfaceId)
+      )) {
+        result.markChainRules.push([
+          '-A',
+          ROUTING_MARK_CHAIN,
+          '-s',
+          source.ipv4Address + '/32',
+          '-i',
+          source.interfaceId,
+          '-m',
+          'comment',
+          '--comment',
+          ROUTING_OWNER_COMMENT + ' regional fallback ' + source.clientId,
+          '-j',
+          'MARK',
+          '--set-xmark',
+          formatMark(fwmark) + '/' + mask,
+        ]);
+      }
+      addRule({
+        family: 4,
+        table,
+        priority: ROUTING_PRIORITY_BASE + slot,
+        protocol: WG_EASY_ROUTE_PROTOCOL,
+        fwmark,
+        mask: FWMARK_MASK,
+      });
+      // Disjoint winners make the fallback table exact for a mixed program.
+      // A regional destination always closes when native classification is absent.
+      const manualNat = new Map<
+        string,
+        { source: string; withNat: string[]; withoutNat: boolean }
+      >();
+      for (const branch of program.branches) {
+        const group = byGroup.get(branch.groupId)!;
+        const action = group.regional ? 'block' : branch.action;
+        if (action === 'host') continue;
+        addRoute({
+          family: 4,
+          table,
+          protocol: WG_EASY_ROUTE_PROTOCOL,
+          prefix: branch.prefix,
+          type: action === 'block' ? 'unreachable' : 'unicast',
+          ...(action === 'exit' ? { device: group.exitInterfaceId! } : {}),
+        });
+        if (action === 'exit') {
+          const iface = group.exitInterfaceId!;
+          const selection = manualNat.get(iface) ?? {
+            source: group.serverIpv4Address!,
+            withNat: [],
+            withoutNat: false,
+          };
+          if (group.natEnabled) selection.withNat.push(branch.prefix);
+          else selection.withoutNat = true;
+          manualNat.set(iface, selection);
+        }
+      }
+      for (const [iface, selection] of manualNat) {
+        if (!selection.withNat.length) continue;
+        for (const dst of selection.withoutNat ? selection.withNat : [null])
+          result.natChainRules.push([
+            '-A',
+            ROUTING_NAT_CHAIN,
+            '-o',
+            iface,
+            ...(dst ? ['-d', dst] : []),
+            '-m',
+            'mark',
+            '--mark',
+            formatMark(fwmark) + '/' + mask,
+            '-m',
+            'comment',
+            '--comment',
+            ROUTING_OWNER_COMMENT + ' regional fallback ' + slot,
+            '-j',
+            'SNAT',
+            '--to-source',
+            selection.source,
+          ]);
+      }
+      continue;
+    }
     if (!program.branches.length) continue;
     const signature = program.branches.map((b) => [
       b.prefix,
@@ -256,6 +351,11 @@ export function renderRoutingPolicyLinux(
     clientId: p.clientId,
     prefixes: [...p.prefixes],
   }));
+  if (
+    result.nativeClassifier &&
+    (result.routes.length > 20000 || result.natChainRules.length > 4096)
+  )
+    throw new PolicyValidationError('regional_fallback_budget');
   const classifierRules =
     3 +
     result.parentMarkJumps.length +

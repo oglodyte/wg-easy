@@ -134,7 +134,8 @@ export class RoutingPolicyFirewall {
     target: PolicyClientFirewall,
     known: readonly PolicyClientFirewall[],
     guard: RoutingGuardPlan | null,
-    allowAbsent: boolean
+    allowAbsent: boolean,
+    preserveExact: boolean
   ) {
     const plans = [target, ...known].map(validateClientFirewallPolicy);
     if (known.length > 4)
@@ -148,6 +149,14 @@ export class RoutingPolicyFirewall {
       });
       assertKnown(save, plans, family, allowAbsent, guard);
       const hooks = routingGuardRepositionRules(save, guard, family);
+      if (preserveExact) {
+        try {
+          assertKnown(save, [target], family, false, guard);
+          continue;
+        } catch {
+          // The earlier ownership check admitted this older manifest for replacement.
+        }
+      }
       documents.push({
         family,
         binary,
@@ -170,10 +179,10 @@ export class RoutingPolicyFirewall {
     target: PolicyClientFirewall,
     known: readonly PolicyClientFirewall[],
     guard: RoutingGuardPlan | null,
-    { allowAbsent = false } = {}
+    { allowAbsent = false, preserveExact = false } = {}
   ) {
     await this.safe('preflight_failed', () =>
-      this.documents(target, known, guard, allowAbsent)
+      this.documents(target, known, guard, allowAbsent, preserveExact)
     );
   }
 
@@ -181,16 +190,24 @@ export class RoutingPolicyFirewall {
     target: PolicyClientFirewall,
     known: readonly PolicyClientFirewall[],
     guard: RoutingGuardPlan,
-    { allowAbsent = false } = {}
+    { allowAbsent = false, preserveExact = false } = {}
   ) {
     await this.safe('application_failed', async () => {
-      const documents = await this.documents(target, known, guard, allowAbsent);
+      const documents = await this.documents(
+        target,
+        known,
+        guard,
+        allowAbsent,
+        preserveExact
+      );
       for (const { binary, document } of documents)
         await this.run(`${binary}-restore`, ['--noflush'], {
           input: document,
           log: false,
         });
-      await this.verify(target, guard, { inspectIpv6: documents.length === 2 });
+      await this.verify(target, guard, {
+        inspectIpv6: [target, ...known].some((p) => p.enableIpv6),
+      });
     });
   }
 

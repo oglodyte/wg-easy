@@ -25,6 +25,7 @@ import {
   type RoutingPlan,
 } from '#server/utils/routing';
 import { RoutingExecutor } from '#server/utils/routingExecutor';
+import { RegionalControlUnavailableError } from '#server/utils/nativeRouting';
 import { RoutingPolicyApplication } from '#server/utils/routingPolicyApplication';
 import { admitManagedServerHooks } from '#server/utils/managedServerHooks';
 import { parseManagedInterfaceConfig } from '#server/utils/managedInterfaceState';
@@ -808,18 +809,23 @@ class WireGuard {
       )
         await this.#policyApplication.promote(Database);
       return result;
-    } catch {
+    } catch (error) {
       // Never echo private configs, command output, SQL binds or parser input.
-      const state = await Database.runtime.markGlobalFailed(
-        new Error('routing_policy_reconciliation_failed')
-      );
+      const unavailable = error instanceof RegionalControlUnavailableError;
+      const state = unavailable
+        ? await Database.routingPolicy.markRegionalControlUnavailable()
+        : await Database.runtime.markGlobalFailed(
+            new Error('routing_policy_reconciliation_failed')
+          );
       return {
         success: true,
         revision: state.desiredRevision,
         runtime: {
           status: 'degraded',
           appliedRevision: state.appliedRevision,
-          error: 'routing_policy_reconciliation_failed',
+          error: unavailable
+            ? 'regional_backend_unavailable'
+            : 'routing_policy_reconciliation_failed',
         },
       };
     }

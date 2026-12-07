@@ -2,12 +2,17 @@ import { createHash } from 'node:crypto';
 
 import { normalizeCidr, parseCidr } from 'cidr-tools';
 
+import { isRegionalCountry } from '#shared/utils/regionalCountries';
+import { PolicyValidationError } from '#server/routing/policyValidationError';
+import {
+  indexRegionalSnapshots,
+  REGIONAL_LIMITS,
+} from '#server/utils/regionalSnapshots';
 import type {
   CompiledPolicy,
   PolicyCell,
   PolicyClient,
   PolicyCounts,
-  PolicyGroup,
   PolicySnapshot,
 } from '#shared/types/routingPolicy';
 import {
@@ -37,24 +42,8 @@ export const POLICY_LIMITS = {
 
 type Range = { start: number; end: number };
 type Prefix = Range & { cidr: string; rank: number };
-export class PolicyValidationError extends Error {
-  constructor(
-    readonly code: string,
-    readonly detail: {
-      groupIds?: number[];
-      clientIds?: number[];
-      interfaceId?: string;
-      destination?: string;
-      budget?: string;
-      limit?: number;
-      actual?: number;
-    } = {}
-  ) {
-    // Deliberately exclude input strings/keys from errors and logs.
-    super(`Routing policy: ${code}`);
-    this.name = 'PolicyValidationError';
-  }
-}
+export { PolicyValidationError } from '#server/routing/policyValidationError';
+
 function limit(
   budget: string,
   actual: number,
@@ -183,6 +172,14 @@ function validateIdentities(snapshot: PolicySnapshot) {
 /** Inactive Phase 1 compiler. No DB, health, subprocess, or Linux access. */
 export function compileRoutingPolicy(snapshot: PolicySnapshot): CompiledPolicy {
   limit('groups', snapshot.groups.length, POLICY_LIMITS.groups);
+  const snapshots = indexRegionalSnapshots(snapshot.regionalSnapshots ?? []);
+  const regional = snapshot.groups.some(
+    (g) => g.enabled && g.destinationCountries?.length
+  );
+  const limits = regional
+    ? { ...POLICY_LIMITS, ...REGIONAL_LIMITS }
+    : POLICY_LIMITS;
+  let attachedEntries = 0;
   validateIdentities(snapshot);
   const clients = new Map(snapshot.clients.map((c) => [c.id, c]));
   const interfaces = new Set(
@@ -255,22 +252,64 @@ export function compileRoutingPolicy(snapshot: PolicySnapshot): CompiledPolicy {
         );
         memberships.set(id, memberGroups);
       }
+      const countries = g.destinationCountries ?? [];
+      if (
+        new Set(countries).size !== countries.length ||
+        countries.some((code) => !isRegionalCountry(code))
+      )
+        throw new PolicyValidationError('invalid_destination_country', {
+          groupIds: [g.id],
+        });
       if (
         g.enabled &&
         (!g.memberClientIds.length ||
           !g.exits.some((e) => e.enabled) ||
-          !g.routedIpv4Prefixes.length)
+          (!g.routedIpv4Prefixes.length && !countries.length))
       )
         throw new PolicyValidationError('enabled_group_incomplete', {
           groupIds: [g.id],
         });
-      const included = [
-        ...new Set(g.routedIpv4Prefixes.map((s) => prefix(s).cidr)),
-      ]
-        .map(prefix)
-        .sort((a, b) => a.start - b.start || b.rank - a.rank);
+      const originals = new Map<string, Prefix>();
+      const origins = new Map<string, string[]>();
+      const include = (item: Prefix, origin: string) => {
+        if (!originals.has(item.cidr)) originals.set(item.cidr, item);
+        if (countries.length) {
+          const labels = origins.get(item.cidr) ?? [];
+          if (!labels.includes(origin)) labels.push(origin);
+          origins.set(item.cidr, labels);
+        }
+      };
+      for (const value of g.routedIpv4Prefixes)
+        include(prefix(value), 'manual');
+      for (const code of [...countries].sort()) {
+        const entry = snapshots.get(code);
+        if (!entry && !g.enabled) continue;
+        if (!entry)
+          throw new PolicyValidationError('regional_snapshot_unavailable', {
+            groupIds: [g.id],
+          });
+        attachedEntries += entry.length;
+        limit(
+          'regional_group_entries',
+          attachedEntries,
+          REGIONAL_LIMITS.dispatch,
+          [g.id]
+        );
+        for (const item of entry) include(item, code);
+      }
+      const included = [...originals.values()].sort(
+        (a, b) => a.start - b.start || b.rank - a.rank
+      );
       const excluded = union((g.excludedIpv4Prefixes ?? []).map(prefix));
-      return { ...g, included, excluded };
+      // CIDRs nest or are disjoint. A group has at most 33 active prefix lengths.
+      const byRank = new Map<number, Map<number, Prefix>>();
+      for (const item of included) {
+        const map = byRank.get(item.rank) ?? new Map<number, Prefix>();
+        map.set(item.start, item);
+        byRank.set(item.rank, map);
+      }
+      const ranks = [...byRank.keys()].sort((a, b) => b - a);
+      return { ...g, included, excluded, origins, byRank, ranks };
     });
   for (const c of clients.values()) {
     if (!interfaces.has(c.interfaceId))
@@ -304,20 +343,19 @@ export function compileRoutingPolicy(snapshot: PolicySnapshot): CompiledPolicy {
     candidateComparisons: 0,
     generatedPeerPrefixes: 0,
   };
-  const work = (groupIds?: number[]) => {
-    limit(
-      'winner_work',
-      ++counts.winnerWork,
-      POLICY_LIMITS.winnerWork,
-      groupIds
+  const work = (groupIds?: number[], steps = 1) => {
+    counts.winnerWork = Math.min(
+      POLICY_LIMITS.winnerWork + 1,
+      counts.winnerWork + steps
     );
+    limit('winner_work', counts.winnerWork, POLICY_LIMITS.winnerWork, groupIds);
   };
   // Group sources first: no source-by-interval matrix is ever allocated.
   const programMap = new Map<string, CompiledPolicy['programs'][number]>();
   const perGroupDispatch = new Map<number, number>();
   const addDispatch = (id: number, n: number) => {
     const total = (perGroupDispatch.get(id) ?? 0) + n;
-    limit('group_dispatch', total, POLICY_LIMITS.groupDispatch, [id]);
+    limit('group_dispatch', total, limits.groupDispatch, [id]);
     perGroupDispatch.set(id, total);
   };
   for (const c of [...clients.values()].sort((a, b) => a.id - b.id)) {
@@ -350,7 +388,7 @@ export function compileRoutingPolicy(snapshot: PolicySnapshot): CompiledPolicy {
   const boundary = (r: Range) => {
     boundaries.add(r.start);
     boundaries.add(r.end);
-    limit('intervals', boundaries.size - 1, POLICY_LIMITS.intervals);
+    limit('intervals', boundaries.size - 1, limits.intervals);
   };
   for (const g of active)
     for (const r of [...g.included, ...g.excluded]) boundary(r);
@@ -399,13 +437,21 @@ export function compileRoutingPolicy(snapshot: PolicySnapshot): CompiledPolicy {
     if (rankCache.has(key)) return rankCache.get(key)!;
     const start = intervals[index]!.start;
     let result: Prefix | null = null;
-    for (const r of g.included) {
-      work([g.id]);
-      if (contains(r, start) && (!result || r.rank > result.rank)) result = r;
+    // Preserve the published admission envelope for unmodified manual-only policies.
+    if (!regional) work([g.id], g.included.length + g.excluded.length);
+    for (const bits of g.ranks) {
+      if (regional) work([g.id]);
+      const size = 2 ** (32 - bits);
+      result = g.byRank.get(bits)!.get(Math.floor(start / size) * size) ?? null;
+      if (result) break;
     }
     for (const r of g.excluded) {
-      work([g.id]);
-      if (contains(r, start)) result = null;
+      if (regional) work([g.id]);
+      if (r.start > start) break;
+      if (contains(r, start)) {
+        result = null;
+        break;
+      }
     }
     rankCache.set(key, result);
     return result;
@@ -429,7 +475,7 @@ export function compileRoutingPolicy(snapshot: PolicySnapshot): CompiledPolicy {
     for (let i = 0; i < intervals.length; i++) {
       const region = intervals[i]!;
       if (bypass.some((r) => contains(r, region.start))) continue;
-      let winner: { group: PolicyGroup; match: Prefix } | undefined;
+      let winner: { group: (typeof groups)[number]; match: Prefix } | undefined;
       const tied: number[] = [];
       for (const g of participating) {
         work(program.groupIds);
@@ -452,6 +498,9 @@ export function compileRoutingPolicy(snapshot: PolicySnapshot): CompiledPolicy {
         groupId: winner.group.id,
         originalPrefix: winner.match.cidr,
         specificity: winner.match.rank,
+        ...(winner.group.origins.has(winner.match.cidr)
+          ? { origins: winner.group.origins.get(winner.match.cidr)! }
+          : {}),
       };
       program.cells.push(cell);
       scopes.get(cell.groupId)!.add(i);
@@ -510,6 +559,9 @@ export function compileRoutingPolicy(snapshot: PolicySnapshot): CompiledPolicy {
       allExitsDownPolicy: g.allExitsDownPolicy,
     };
   });
+  const peerIds = new Map(
+    [...clients.values()].map((c) => [c.id, policyPeerId(c)])
+  );
   const claims: CompiledPolicy['candidateClaims'] = [];
   for (const g of active)
     for (const i of scopes.get(g.id)!)
@@ -524,7 +576,7 @@ export function compileRoutingPolicy(snapshot: PolicySnapshot): CompiledPolicy {
           groupId: g.id,
           clientId: c.id,
           interfaceId: c.interfaceId,
-          peerId: policyPeerId(c),
+          peerId: peerIds.get(c.id)!,
         });
       }
   counts.candidateClaims = claims.length;
@@ -541,7 +593,7 @@ export function compileRoutingPolicy(snapshot: PolicySnapshot): CompiledPolicy {
         [claim.groupId]
       );
       if (
-        policyPeerId(other) !== claim.peerId &&
+        peerIds.get(other.id) !== claim.peerId &&
         policyCandidatesCanCoexist(c, other)
       )
         throw new PolicyValidationError('peer_conflict', {
@@ -577,14 +629,12 @@ export function compileRoutingPolicy(snapshot: PolicySnapshot): CompiledPolicy {
     limit(
       'global_peer_prefixes',
       counts.generatedPeerPrefixes,
-      POLICY_LIMITS.globalPrefixes,
+      limits.globalPrefixes,
       [g.id]
     );
     for (const iface of new Set(candidates.map((c) => c.interfaceId))) {
       const n = (interfaceCounts.get(iface) ?? 0) + g.effectivePrefixes.length;
-      limit('interface_peer_prefixes', n, POLICY_LIMITS.interfacePrefixes, [
-        g.id,
-      ]);
+      limit('interface_peer_prefixes', n, limits.interfacePrefixes, [g.id]);
       interfaceCounts.set(iface, n);
     }
     for (const peer of new Set(candidates.map(policyPeerId))) {
@@ -596,7 +646,7 @@ export function compileRoutingPolicy(snapshot: PolicySnapshot): CompiledPolicy {
       limit(
         'peer_prefixes',
         policyRangeCidrs(merged).length,
-        POLICY_LIMITS.peerPrefixes,
+        limits.peerPrefixes,
         [g.id]
       );
       peerRanges.set(peer, merged);
@@ -624,8 +674,21 @@ export function compileRoutingPolicy(snapshot: PolicySnapshot): CompiledPolicy {
     candidateClaims: claims,
     basePeers,
   };
+  const selectedCountries = new Set(
+    snapshot.groups.flatMap((g) => g.destinationCountries ?? [])
+  );
+  const versions = snapshot.regionalSnapshots
+    ?.filter((s) => selectedCountries.has(s.country))
+    .map(({ country, digest }) => ({ country, digest }))
+    .sort((a, b) => a.country.localeCompare(b.country));
   const fingerprint = createHash('sha256')
-    .update(JSON.stringify(semantic))
+    .update(
+      JSON.stringify(
+        versions?.length
+          ? { ...semantic, regionalVersions: versions }
+          : semantic
+      )
+    )
     .digest('hex');
   return { ...semantic, fingerprint, counts };
 }

@@ -22,6 +22,12 @@
       }}
     </p>
     <p v-if="preview.explanation">{{ explain(preview.explanation) }}</p>
+    <p
+      v-for="entry in preview.manualCoverage.filter((item) => item.covered)"
+      :key="entry.country"
+    >
+      {{ $t('admin.regional.manualCoverage', entry) }}
+    </p>
     <ul class="list-inside list-disc">
       <li v-for="(example, index) in preview.winnerExamples" :key="index">
         {{ explain(example) }}
@@ -39,7 +45,7 @@
             group.shadowed
               ? 'admin.routing.shadowed'
               : 'admin.routing.effectiveCoverage',
-            { prefixes: group.effectivePrefixes.join(', ') || '—' }
+            { prefixes: group.effectivePrefixes.slice(0, 12).join(', ') || '—' }
           )
         }}
       </p>
@@ -47,6 +53,13 @@
         {{
           $t('admin.routing.allDownPreview', {
             action: $t(`admin.routing.${group.allExitsDownPolicy}`),
+          })
+        }}
+      </p>
+      <p v-if="group.effectivePrefixes.length > 12">
+        {{
+          $t('admin.regional.prefixCount', {
+            count: group.effectivePrefixes.length,
           })
         }}
       </p>
@@ -112,11 +125,19 @@ function explain(example: NonNullable<Preview['explanation']>) {
   const group = props.preview.groups.find(
     (value) => value.id === example.winner!.groupId
   );
-  return t('admin.routing.explanationWinner', {
+  const winner = t('admin.routing.explanationWinner', {
     member: client(example.memberClientId),
     destination: example.destinationIpv4,
     prefix: example.winner.originalPrefix,
     group: group?.name ?? `#${example.winner.groupId}`,
   });
+  const origins = (example.winner.origins ?? ['manual']).map((origin) =>
+    origin === 'manual' ? t('admin.regional.manual') : `IPdeny ${origin}`
+  );
+  return [
+    winner,
+    t('admin.regional.matchSource', { origins: origins.join(', ') }),
+    observed(example.winner.groupId),
+  ].join(' ');
 }
 </script>

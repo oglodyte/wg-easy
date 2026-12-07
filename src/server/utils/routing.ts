@@ -505,7 +505,7 @@ export type OwnershipConflict = {
   description: string;
 };
 
-function isRoutingTable(table: number) {
+export function isRoutingTable(table: number) {
   return (
     table === SITE_TO_SITE_TABLE_ID ||
     (table >= ROUTING_TABLE_BASE + ROUTING_SLOT_MIN &&
@@ -513,7 +513,7 @@ function isRoutingTable(table: number) {
   );
 }
 
-function isRoutingPriority(priority: number) {
+export function isRoutingPriority(priority: number) {
   return (
     priority === SITE_TO_SITE_PRIORITY ||
     (priority >= ROUTING_PRIORITY_BASE + ROUTING_SLOT_MIN &&
@@ -669,6 +669,8 @@ export type PlannedPolicyRule = {
 };
 
 export type RoutingPlan = {
+  regionalZones?: import('#server/utils/regionalConntrack').RegionalZone[];
+  nativeClassifier?: import('#server/utils/nativeRouting').NativeRoutingTable;
   executionAvailable: true;
   ownership: {
     routeProtocol: number;

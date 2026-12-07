@@ -1,5 +1,6 @@
 import { defineNitroPlugin } from 'nitropack/runtime';
 
+import Database from '#server/utils/Database';
 import WireGuard from '#server/utils/WireGuard';
 import { RELEASE } from '#server/utils/config';
 import { close as closeDatabase } from '#db/sqlite';
@@ -17,6 +18,7 @@ export default defineNitroPlugin((nitroApp) => {
 `);
   nitroApp.hooks.hook('close', async () => {
     console.log('Shutting down');
+    await Database.regionalRefresh.stop();
     await WireGuard.Shutdown();
     await closeDatabase();
   });

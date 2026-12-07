@@ -3,6 +3,8 @@ import { afterEach, describe, expect, test, vi } from 'vitest';
 
 import { policyDatabase } from '../helpers/policyDatabase';
 
+import regionalStatus from '#server/api/admin/regional-routing/index.get';
+import regionalAction from '#server/api/admin/regional-routing/index.post';
 import previewRoute from '#server/api/admin/routing-groups/preview.post';
 import createRoute from '#server/api/admin/routing-groups/index.post';
 import updateRoute from '#server/api/admin/routing-groups/[groupId]/index.post';
@@ -75,6 +77,8 @@ async function fixture(version = 2) {
     },
     created = await f.groups.createAggregate(group),
     router = createRouter()
+      .get('/api/admin/regional-routing', regionalStatus)
+      .post('/api/admin/regional-routing', regionalAction)
       .post('/api/admin/routing-groups/preview', previewRoute)
       .post('/api/admin/routing-groups', createRoute)
       .post('/api/admin/routing-groups/:groupId', updateRoute)
@@ -102,6 +106,25 @@ async function fixture(version = 2) {
   };
 }
 describe('admin preview and fresh save contracts', () => {
+  test('regional status and maintenance actions require admin access', async () => {
+    const f = await fixture();
+    state.user = { id: 1, role: 2 };
+    const url = '/api/admin/regional-routing';
+    expect((await f.request('GET', url)).status).toBe(403);
+    for (const action of [
+      'refresh',
+      'pause',
+      'resume',
+      'review',
+      'approve',
+      'rollback',
+    ]) {
+      expect(
+        (await f.request('POST', url, { action, country: 'RU' })).status
+      ).toBe(403);
+    }
+    expect(WireGuard.requestReconcile).not.toHaveBeenCalled();
+  });
   test('invalid included or excluded lengths reject preview and mutations without writes', async () => {
     const f = await fixture(),
       before = await f.groups.getStatus();

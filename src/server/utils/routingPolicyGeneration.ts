@@ -118,6 +118,10 @@ export function specializePrivateRoutingGeneration(
     ])
   );
   const specialized = specializeRoutingPolicy(generation.snapshot, {
+    retainedZones:
+      generation.policy.applied?.plan.namespaceId === namespaceId
+        ? generation.policy.applied?.plan.regionalZones
+        : undefined,
     selectedExitClientIds: selections,
     enabledInterfaceIds: enabled,
     upInterfaceIds: up,

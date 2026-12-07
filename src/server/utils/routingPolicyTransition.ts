@@ -134,7 +134,33 @@ export function buildRoutingPolicyTransition(
   }
 ) {
   const scopes = new Map<string, RoutingGuardScope>();
-  const add = (scope: RoutingGuardScope) => {
+  const regional = !!(previous?.regionalVersions || target.regionalVersions);
+  const packed = new Map<
+    string,
+    {
+      scope: RoutingGuardScope;
+      field: 'source' | 'destination';
+      prefixes: Set<string>;
+    }
+  >();
+  let attached = 0;
+  const add = (scope: RoutingGuardScope, field: 'source' | 'destination') => {
+    if (regional && !scope[field].includes(':')) {
+      const key = JSON.stringify({ ...scope, [field]: '@' + field });
+      let entry = packed.get(key);
+      if (!entry) {
+        if (packed.size >= 128)
+          throw new RoutingGuardError('regional_guard_shape_budget');
+        entry = { scope, field, prefixes: new Set() };
+        packed.set(key, entry);
+      }
+      if (!entry.prefixes.has(scope[field])) {
+        if (++attached > 256000)
+          throw new RoutingGuardError('regional_guard_work_budget');
+        entry.prefixes.add(scope[field]);
+      }
+      return;
+    }
     scopes.set(JSON.stringify(scope), scope);
     if (scopes.size > POLICY_LIMITS.guardRules)
       throw new RoutingGuardError('rule_budget_exceeded', {
@@ -201,31 +227,40 @@ export function buildRoutingPolicyTransition(
           )
             continue;
           for (const prefix of policyRangeCidrs([{ start, end }]))
-            add({
-              direction: 'input',
-              inputInterface: group.exitInterfaceId,
-              source: prefix,
-              destination: `${group.serverIpv4Address}/32`,
-            });
+            add(
+              {
+                direction: 'input',
+                inputInterface: group.exitInterfaceId,
+                source: prefix,
+                destination: `${group.serverIpv4Address}/32`,
+              },
+              'source'
+            );
         }
       }
       changedPrefixes = policyRangeCidrs(changed);
       changedByProgram.set(programKey, changedPrefixes);
     }
     for (const prefix of changedPrefixes) {
-      add({
-        direction: 'forward',
-        inputInterface: source.interfaceId,
-        source: `${source.ipv4Address}/32`,
-        destination: prefix,
-      });
+      add(
+        {
+          direction: 'forward',
+          inputInterface: source.interfaceId,
+          source: `${source.ipv4Address}/32`,
+          destination: prefix,
+        },
+        'destination'
+      );
       // Tracked SNAT replies are reverse-translated before the filter hook.
-      add({
-        direction: 'forward',
-        outputInterface: source.interfaceId,
-        source: prefix,
-        destination: `${source.ipv4Address}/32`,
-      });
+      add(
+        {
+          direction: 'forward',
+          outputInterface: source.interfaceId,
+          source: prefix,
+          destination: `${source.ipv4Address}/32`,
+        },
+        'source'
+      );
     }
   }
   // The peer map may stay the same while an unmarked site route is removed.
@@ -247,10 +282,16 @@ export function buildRoutingPolicyTransition(
       .filter((p) => p.version === family)
       .map((p) => ({ start: p.start, end: p.end + 1n }));
     for (const prefix of claimRangeCidrs(siteRanges, family)) {
-      add({ direction: 'forward', source: any, destination: prefix });
-      add({ direction: 'output', source: any, destination: prefix });
-      add({ direction: 'forward', source: prefix, destination: any });
-      add({ direction: 'input', source: prefix, destination: any });
+      add(
+        { direction: 'forward', source: any, destination: prefix },
+        'destination'
+      );
+      add(
+        { direction: 'output', source: any, destination: prefix },
+        'destination'
+      );
+      add({ direction: 'forward', source: prefix, destination: any }, 'source');
+      add({ direction: 'input', source: prefix, destination: any }, 'source');
     }
   }
   const oldPeers = new Map(previous?.peers.map((p) => [p.peerId, p]) ?? []),
@@ -302,8 +343,9 @@ export function buildRoutingPolicyTransition(
       changedPeers.add(peer.peerId);
   for (const id of new Set([...oldPeers.keys(), ...newPeers.keys()]))
     if (
+      !regional &&
       JSON.stringify(oldPeers.get(id)?.prefixes) !==
-      JSON.stringify(newPeers.get(id)?.prefixes)
+        JSON.stringify(newPeers.get(id)?.prefixes)
     )
       changedPeers.add(id);
   const indexPeers = (peers: AppliedRoutingPolicyPlan['peers']) => {
@@ -340,38 +382,56 @@ export function buildRoutingPolicyTransition(
           oldOwner = lookup(before.root, start, bits),
           newOwner = lookup(after.root, start, bits);
         if (
+          (regional && oldOwner !== newOwner) ||
           (oldOwner && changedPeers.has(oldOwner)) ||
           (newOwner && changedPeers.has(newOwner))
         )
           changed.push({ start, end });
       }
       for (const prefix of claimRangeCidrs(changed, family)) {
-        add({
-          direction: 'forward',
-          outputInterface: interfaceId,
-          source: any,
-          destination: prefix,
-        });
-        add({
-          direction: 'output',
-          outputInterface: interfaceId,
-          source: any,
-          destination: prefix,
-        });
-        add({
-          direction: 'forward',
-          inputInterface: interfaceId,
-          source: prefix,
-          destination: any,
-        });
-        add({
-          direction: 'input',
-          inputInterface: interfaceId,
-          source: prefix,
-          destination: any,
-        });
+        add(
+          {
+            direction: 'forward',
+            outputInterface: interfaceId,
+            source: any,
+            destination: prefix,
+          },
+          'destination'
+        );
+        add(
+          {
+            direction: 'output',
+            outputInterface: interfaceId,
+            source: any,
+            destination: prefix,
+          },
+          'destination'
+        );
+        add(
+          {
+            direction: 'forward',
+            inputInterface: interfaceId,
+            source: prefix,
+            destination: any,
+          },
+          'source'
+        );
+        add(
+          {
+            direction: 'input',
+            inputInterface: interfaceId,
+            source: prefix,
+            destination: any,
+          },
+          'source'
+        );
       }
     }
   }
-  return buildRoutingGuard([...scopes.values()], { protectedPaths });
+  const result = [...scopes.values()];
+  for (const { scope, field, prefixes } of packed.values()) {
+    const [first, ...additional] = [...prefixes].sort();
+    result.push({ ...scope, [field]: first!, region: { field, additional } });
+  }
+  return buildRoutingGuard(result, { protectedPaths });
 }

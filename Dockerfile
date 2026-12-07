@@ -2,10 +2,6 @@ ARG NODE_IMAGE=docker.io/library/node:24.22.1-alpine3.23@sha256:0468540aa58203ff
 FROM ${NODE_IMAGE} AS build
 WORKDIR /app
 
-ARG AMNEZIAWG_GO_VERSION=v3.1.20260828
-ARG AMNEZIAWG_GO_COMMIT=b5928efb6ca19f0153958460c3d141f04abc5c2e
-ARG AMNEZIAWG_TOOLS_VERSION=v3.1.20260812
-ARG AMNEZIAWG_TOOLS_COMMIT=ee0f0a9aa34ff0a0da4b3433b9512781cfe02843
 ARG PNPM_VERSION=12.14.0
 
 # Install the repository-declared package manager without a moving Corepack update.
@@ -20,9 +16,18 @@ RUN pnpm install --frozen-lockfile --ignore-scripts
 
 # Build UI
 COPY src ./
-RUN pnpm exec nuxt prepare && pnpm build
+RUN pnpm exec nuxt prepare && pnpm build && \
+    pnpm exec esbuild native/regional-observer.ts --bundle --platform=node --format=cjs --outfile=.output/server/regional-observer.cjs
 
-# Build amneziawg-tools
+# The pinned AWG tools are independent of changes to the application.
+FROM ${NODE_IMAGE} AS awg-build
+WORKDIR /app
+ARG AMNEZIAWG_GO_VERSION=v3.1.20260828
+ARG AMNEZIAWG_GO_COMMIT=b5928efb6ca19f0153958460c3d141f04abc5c2e
+ARG AMNEZIAWG_TOOLS_VERSION=v3.1.20260812
+ARG AMNEZIAWG_TOOLS_COMMIT=ee0f0a9aa34ff0a0da4b3433b9512781cfe02843
+COPY src/native/network-namespace-cookie.c native/network-namespace-cookie.c
+COPY scripts/awg-syncconf-delta.patch /tmp/awg-syncconf-delta.patch
 COPY staging/phase0/client-lab/patch-awg-quick.sh /tmp/patch-awg-quick.sh
 RUN apk add linux-headers build-base go git && \
     cc -std=c11 -Wall -Wextra -Werror -O2 native/network-namespace-cookie.c -o /app/wg-easy-netns-cookie && \
@@ -34,8 +39,12 @@ RUN apk add linux-headers build-base go git && \
     cd amneziawg-go && \
     make && \
     cd ../amneziawg-tools/src && \
+    patch -p1 < /tmp/awg-syncconf-delta.patch && \
     make && \
     sed -i 's|\[\[ $proto == -4 \]\] && cmd sysctl -q net\.ipv4\.conf\.all\.src_valid_mark=1|[[ $proto == -4 ]] \&\& [[ $(sysctl -n net.ipv4.conf.all.src_valid_mark) != 1 ]] \&\& cmd sysctl -q net.ipv4.conf.all.src_valid_mark=1|' ./wg-quick/linux.bash
+
+COPY src/native/regional-observe.c native/regional-observe.c
+RUN cc -std=c11 -Wall -Wextra -Werror -O2 native/regional-observe.c -o /app/wg-easy-regional-observe
 
 # Copy build result to a new image.
 # This saves a lot of disk space.
@@ -52,12 +61,13 @@ COPY --from=build /app/server/database/migrations /app/server/database/migration
 COPY --from=build /app/cli/cli.sh /usr/local/bin/cli
 RUN chmod +x /usr/local/bin/cli
 # Copy amneziawg-go
-COPY --from=build /app/amneziawg-go/amneziawg-go /usr/bin/amneziawg-go
-COPY --from=build /app/wg-easy-netns-cookie /usr/local/bin/wg-easy-netns-cookie
+COPY --from=awg-build /app/amneziawg-go/amneziawg-go /usr/bin/amneziawg-go
+COPY --from=awg-build /app/wg-easy-regional-observe /usr/local/bin/wg-easy-regional-observe
+COPY --from=awg-build /app/wg-easy-netns-cookie /usr/local/bin/wg-easy-netns-cookie
 RUN chmod +x /usr/bin/amneziawg-go
 # Copy amneziawg-tools
-COPY --from=build /app/amneziawg-tools/src/wg /usr/bin/awg
-COPY --from=build /app/amneziawg-tools/src/wg-quick/linux.bash /usr/bin/awg-quick
+COPY --from=awg-build /app/amneziawg-tools/src/wg /usr/bin/awg
+COPY --from=awg-build /app/amneziawg-tools/src/wg-quick/linux.bash /usr/bin/awg-quick
 RUN chmod +x /usr/bin/awg /usr/bin/awg-quick
 
 # Install Linux packages
@@ -68,6 +78,7 @@ RUN apk add --no-cache \
     ip6tables \
     iproute2 \
     nftables \
+    conntrack-tools \
     kmod \
     iptables-legacy \
     wireguard-go \

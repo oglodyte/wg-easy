@@ -1,7 +1,11 @@
+import { isDeepStrictEqual } from 'node:util';
+
 import { normalizeCidr, parseCidr } from 'cidr-tools';
 import { isIPv4, isIPv6 } from 'is-ip';
 import z from 'zod';
 
+import { regionalCountries } from '#shared/utils/regionalCountries';
+import { idForTranslation } from '#server/utils/regionalConntrack';
 import { buildRoutingGuard } from '#server/utils/routingGuard';
 import { ClientFirewallPolicySchema } from '#server/utils/clientFirewallPolicy';
 import { isRoutingPolicyBackupReference } from '#server/utils/routingPolicyBackups';
@@ -57,6 +61,36 @@ const branch = z.strictObject({
   action: z.enum(['exit', 'block', 'host']),
 });
 const planSchema = z.strictObject({
+  regionalZones: z
+    .array(
+      z.strictObject({
+        id: z.number().int().min(32768).max(65535),
+        translation: z.union([address, z.literal('preserve')]),
+      })
+    )
+    .min(1)
+    .max(128)
+    .refine((zones) =>
+      zones.every(
+        (entry, i) =>
+          entry.id === idForTranslation(entry.translation) &&
+          (i === 0 || entry.id > zones[i - 1]!.id)
+      )
+    )
+    .optional(),
+  regionalVersions: z
+    .array(
+      z.strictObject({
+        country: z.enum(regionalCountries),
+        digest: fingerprint,
+      })
+    )
+    .min(1)
+    .max(regionalCountries.length)
+    .refine((items) =>
+      items.every((v, i) => i === 0 || items[i - 1]!.country < v.country)
+    )
+    .optional(),
   version: z.literal(2),
   namespaceId: RoutingKernelNamespaceSchema.optional(),
   clientFirewall: ClientFirewallPolicySchema,
@@ -87,6 +121,7 @@ const planSchema = z.strictObject({
       z.strictObject({
         id,
         routingSlot: RoutingSlotSchema,
+        regional: z.literal(true).optional(),
         enabled: z.boolean(),
         allExitsDownPolicy: z.enum(['block', 'host']),
         natEnabled: z.boolean(),
@@ -112,6 +147,12 @@ const journalSchema = z.strictObject({
   plan: planSchema,
 });
 const guardScope = z.strictObject({
+  region: z
+    .strictObject({
+      field: z.enum(['source', 'destination']),
+      additional: z.array(prefix(4)).max(20256),
+    })
+    .optional(),
   direction: z.enum(['input', 'forward', 'output']),
   inputInterface: InterfaceNameSchema.optional(),
   outputInterface: InterfaceNameSchema.optional(),
@@ -146,7 +187,9 @@ const bootstrapSchema = z.strictObject({
     .max(POLICY_LIMITS.groups),
   peers: planSchema.shape.peers,
 });
-const pendingSchema = journalSchema.extend({
+const envelopeSchema = journalSchema.extend({ plan: z.unknown() });
+const pendingSchema = envelopeSchema.extend({
+  repairMissingClassifier: z.literal(true).optional(),
   bootstrap: bootstrapSchema.optional(),
   withdrawal: z
     .strictObject({
@@ -203,6 +246,12 @@ function validatePlan(plan: AppliedRoutingPolicyPlan) {
     scaffold > 4096
   )
     fail();
+  if (
+    !!plan.regionalVersions !== plan.groups.some((g) => g.regional) ||
+    plan.groups.some((g) => g.regional && !g.enabled)
+  )
+    fail();
+  const bypassRanges = plan.bypassPrefixes.map((p) => parseCidr(p));
   const interfaces = new Map(plan.interfaces.map((i) => [i.interfaceId, i]));
   const groups = new Map(plan.groups.map((g) => [g.id, g]));
   const peers = new Map(plan.peers.map((p) => [p.clientId, p]));
@@ -294,8 +343,7 @@ function validatePlan(plan: AppliedRoutingPolicyPlan) {
       list.push(b.prefix);
       byGroup.set(b.groupId, list);
       const r = parseCidr(b.prefix);
-      for (const bypass of plan.bypassPrefixes) {
-        const p = parseCidr(bypass);
+      for (const p of bypassRanges) {
         if (r.start <= p.end && p.start <= r.end) fail();
       }
     }
@@ -307,6 +355,7 @@ function validatePlan(plan: AppliedRoutingPolicyPlan) {
         fail();
     } else {
       const peer = peers.get(selected),
+        owned = new Set(peer?.prefixes),
         iface = group.exitInterfaceId
           ? interfaces.get(group.exitInterfaceId)
           : undefined;
@@ -317,7 +366,7 @@ function validatePlan(plan: AppliedRoutingPolicyPlan) {
         !iface?.observedUp ||
         parseCidr(`${group.serverIpv4Address}/32`).start !==
           parseCidr(iface.ipv4Cidr).start + 1n ||
-        group.effectivePrefixes.some((p) => !peer.prefixes.includes(p))
+        group.effectivePrefixes.some((p) => !owned.has(p))
       )
         fail();
     }
@@ -448,11 +497,25 @@ export function parsePolicyBootstrapBaseline(
   }
 }
 
+// Repeated stage changes carry identical, immutable regional plans. Compare
+// the complete input to the private verified copy, never just its supplied
+// fingerprint. Callers always receive a separate object; cache size is bounded.
+const verifiedRegionalPlans = new Map<string, AppliedRoutingPolicyPlan>();
+
 /** Strict non-secret shape and semantic validation before recovery touches Linux. */
 export function parseRoutingPolicyJournal(
   value: unknown
 ): RoutingPolicyJournal {
   try {
+    const envelope = envelopeSchema.safeParse(value);
+    if (!envelope.success) fail();
+    const cached = verifiedRegionalPlans.get(envelope.data.fingerprint);
+    if (cached && isDeepStrictEqual(envelope.data.plan, cached))
+      return {
+        revision: envelope.data.revision,
+        fingerprint: envelope.data.fingerprint,
+        plan: structuredClone(cached),
+      };
     const result = journalSchema.safeParse(value);
     if (!result.success) fail();
     validatePlan(result.data.plan);
@@ -461,6 +524,19 @@ export function parseRoutingPolicyJournal(
       result.data.fingerprint
     )
       fail();
+    if (
+      result.data.plan.regionalVersions &&
+      JSON.stringify(result.data.plan).length <= 4 * 1024 * 1024
+    ) {
+      if (verifiedRegionalPlans.size >= 3)
+        verifiedRegionalPlans.delete(
+          verifiedRegionalPlans.keys().next().value!
+        );
+      verifiedRegionalPlans.set(
+        result.data.fingerprint,
+        structuredClone(result.data.plan)
+      );
+    }
     return result.data;
   } catch {
     throw new RoutingPolicyJournalError('invalid_record');
@@ -473,6 +549,7 @@ export function parsePendingPolicyTransition(
     const result = pendingSchema.safeParse(value);
     if (!result.success) fail();
     const {
+      repairMissingClassifier,
       bootstrap,
       withdrawal,
       supersededGuardScopes,
@@ -483,6 +560,8 @@ export function parsePendingPolicyTransition(
       ...journal
     } = result.data;
     const parsed = parseRoutingPolicyJournal(journal);
+    if (repairMissingClassifier && (bootstrap || withdrawal?.resetNamespace))
+      fail();
     if (bootstrap) parsePolicyBootstrapBaseline(bootstrap, parsed);
     if (withdrawal) {
       const unavailable = withdrawal.unavailableInterfaceIds;
@@ -522,19 +601,19 @@ export function parsePendingPolicyTransition(
       });
       if (
         !withdrawal?.resetNamespace ||
-        JSON.stringify(superseded.scopes) !==
-          JSON.stringify(supersededGuardScopes)
+        !isDeepStrictEqual(superseded.scopes, supersededGuardScopes)
       )
         fail();
     }
     if (
-      JSON.stringify(guard.scopes) !== JSON.stringify(guardScopes) ||
+      !isDeepStrictEqual(guard.scopes, guardScopes) ||
       !unique(backupBasenames) ||
       (stage === 'restoring' ? errorCode === null : errorCode !== null)
     )
       fail();
     return {
       ...parsed,
+      ...(repairMissingClassifier ? { repairMissingClassifier } : {}),
       ...(bootstrap ? { bootstrap } : {}),
       ...(withdrawal ? { withdrawal } : {}),
       ...(supersededGuardScopes ? { supersededGuardScopes } : {}),

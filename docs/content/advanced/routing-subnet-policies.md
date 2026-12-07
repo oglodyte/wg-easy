@@ -63,3 +63,41 @@ Compare desired and applied revisions after saving. A saved configuration may
 still be pending or degraded. Review interface/group errors and any pending
 transition before relying on the new path. Database configuration alone does
 not prove that the operator-published UDP endpoint is reachable externally.
+
+## IPv4 destination countries
+
+In **Admin → Routing**, select **Destination countries** and search by localized
+name or code. Choose Russia (RU) on its own or select several countries and
+territories from IPdeny’s aggregated IPv4 catalog. Only selected feeds are
+fetched after saving. Each feed and the combined routing policy must fit the
+prefix, address and routing limits. Large feeds or combinations can exceed
+those limits even when their countries appear in the dropdown. IPdeny classifies addresses by allocation. A client's AllowedIPs
+must send the destinations into the tunnel.
+
+For a country-only group, remove the starter `0.0.0.0/0` in the same edit.
+Select the members and ordered exits. Save a preview of the disabled group
+to register the countries, then use **Refresh now** to fetch a first validated
+list. Preview again and enable the group when every selected country is ready.
+Manual includes and country prefixes are combined before manual exclusions.
+The longest original matching prefix wins across groups. Use the member and
+destination preview to see the source, winning group and last applied exit.
+Check an unmatched address too.
+
+IPdeny refreshes run daily with jitter and use the same queue as **Refresh now**.
+The host needs outbound HTTPS to www.ipdeny.com, rootful Docker networking,
+nftables IPv4 interval sets, policy routing and NET_ADMIN. The feed panel
+shows the last check, verified version, age, rejection and retry time. Changed
+address coverage or original prefix boundaries require review. Inspect the
+winner changes before approving a version. **Pause schedule** suspends automatic
+fetches. **Restore previous version** validates the retained snapshot and sends
+it through the coordinator. Compare desired and verified versions after each
+change. Offline operation continues with the last verified policy. If firewall
+control is lost, wg-easy reports degraded while Linux retains that policy.
+
+Back up the entire application data volume to retain desired, applied,
+pending and rollback snapshots. Restore an image with its matching backup.
+Verify the external client handshake, transfer counters and observed egress
+through the published staging UDP endpoint.
+
+Country data and notices are available from [IPdeny](https://www.ipdeny.com/ipblocks/)
+and its [copyright page](https://www.ipdeny.com/copyright.php).

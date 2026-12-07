@@ -244,6 +244,14 @@ describe('strict guarded client firewall recovery', () => {
     ).rejects.toThrow('ownership_unknown');
     expect(k.calls.some((c) => c.binary.endsWith('-restore'))).toBe(false);
   });
+  test('a regional refresh preserves an exact verified client filter and its counters', async () => {
+    const k = kernel();
+    const firewall = new RoutingPolicyFirewall(k.run);
+    const target = fixture();
+    await firewall.apply(target, [target], guard, { preserveExact: true });
+    expect(k.calls.some((c) => c.binary.endsWith('-restore'))).toBe(false);
+    expect(k.calls.some((c) => c.binary === 'ip6tables-save')).toBe(true);
+  });
   test('an earlier foreign ACCEPT cannot masquerade as verified client filtering', async () => {
     const k = kernel();
     // Keep the guard first, but insert a bypass before the known client jump.

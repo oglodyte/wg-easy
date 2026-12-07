@@ -3,6 +3,8 @@ import z from 'zod';
 
 import { CONFIG_FORMAT_SELECTIONS, CONFIG_FORMATS } from '../types/runtime';
 
+import { regionalCountries } from './regionalCountries';
+
 const LINUX_INTERFACE_NAME_MAX_BYTES = 15;
 const ROUTING_SLOT_MIN = 1;
 const ROUTING_SLOT_MAX = 999;
@@ -134,6 +136,12 @@ export const RoutingGroupSchema = z
     exits: z.array(RoutingGroupExitSchema).max(ROUTING_GROUP_EXIT_LIMIT),
     natEnabled: z.boolean(),
     allExitsDownPolicy: z.enum(['block', 'host']),
+    destinationCountries: z
+      .array(z.enum(regionalCountries))
+      .max(regionalCountries.length)
+      .refine((codes) => new Set(codes).size === codes.length)
+      .transform((codes) => codes.sort())
+      .optional(),
     routedIpv4Prefixes: z
       .array(RoutingGroupPrefixSchema)
       .max(ROUTING_GROUP_PREFIX_LIMIT)
@@ -198,7 +206,10 @@ export const RoutingGroupSchema = z
           message: 'Enabled routing groups require an enabled exit candidate',
         });
       }
-      if (group.routedIpv4Prefixes.length === 0) {
+      if (
+        group.routedIpv4Prefixes.length === 0 &&
+        !group.destinationCountries?.length
+      ) {
         context.addIssue({
           code: 'custom',
           path: ['routedIpv4Prefixes'],

@@ -44,11 +44,13 @@ type Dependencies = {
 /** Cold-start proof is stricter than same-namespace owned-generation recovery. */
 export async function verifyColdRoutingNamespace(
   deps: Pick<Dependencies, 'executor' | 'firewall' | 'devices'>,
-  interfaceIds: readonly string[]
+  interfaceIds: readonly string[],
+  regional = false
 ) {
   for (const id of new Set(interfaceIds))
     if (await deps.devices.observe(id))
       throw new RoutingPolicyJournalError('cold_namespace_device_present');
+  if (regional) await deps.executor.verifyRegionalClassifierAbsent();
   const observed = await deps.executor.observe();
   if (
     !preflightRoutingOwnership(observed).ok ||
@@ -92,7 +94,11 @@ export async function rebasePendingRoutingNamespace(
       )
     ),
   ].sort();
-  await verifyColdRoutingNamespace(deps, interfaces);
+  await verifyColdRoutingNamespace(
+    deps,
+    interfaces,
+    !!(previous.plan.regionalVersions || pending.plan.regionalVersions)
+  );
   const oldGuard = buildRoutingGuard(pending.guardScopes, {
     protectedPaths: deps.protectedPaths,
   });

@@ -1,3 +1,10 @@
+# v15.5.0+mir.3
+
+- Select destination countries and territories in IPv4 routing groups. The searchable picker supports multiple selections, including Russia on its own.
+- Combine country lists with manual prefixes and exclusions. Preview the winning policy for a member and destination before saving.
+- Refresh provider lists automatically or on demand. The last verified policy stays active when a refresh fails validation.
+- Back up the persistent volume before upgrading. This release adds migrations `0014_regional_snapshots` and `0015_regional_country_catalog`. To roll back, restore the pre-upgrade volume with its matching image.
+
 # v15.5.0+mir.2
 
 - Open the client QR code dialog when the QR button is clicked.

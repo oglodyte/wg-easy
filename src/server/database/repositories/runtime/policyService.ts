@@ -1,5 +1,6 @@
-import { eq } from 'drizzle-orm';
+import { and, eq, inArray, sql } from 'drizzle-orm';
 
+import { routingGroupRuntimeState } from '../routingGroup/schema';
 import { general } from '../general/schema';
 
 import { routingPolicyRuntime, runtimeReconciliationState } from './schema';
@@ -148,10 +149,49 @@ async function configurationsConverged(
 
 /** Inactive until promotion; the existing coordinator is its sole writer. */
 export class RoutingPolicyRuntimeService {
+  // One prepared transition per service can take the byte-for-byte SQL path.
+  // Restart, supersession, foreign writes or changed revisions use readState.
+  private preparedRegional?: {
+    identity: TransitionIdentity;
+    backup: string;
+    revision: number;
+    fingerprint: string;
+    previousBytes: string;
+    pendingBytes: string;
+    appliedRevision: number;
+  };
   constructor(private readonly db: DBType) {}
 
   get() {
     return this.db.transaction((tx) => readState(tx));
+  }
+
+  /** Historical exit/revision evidence survives loss of control-plane readback. */
+  async markRegionalControlUnavailable(
+    reason:
+      | 'regional_backend_unavailable'
+      | 'regional_classifier_missing' = 'regional_backend_unavailable'
+  ) {
+    await this.db.transaction(async (tx) => {
+      const { applied, pending } = await readState(tx);
+      const ids = new Set(
+        [...(applied?.plan.groups ?? []), ...(pending?.plan.groups ?? [])]
+          .filter((group) => group.enabled && group.regional)
+          .map((group) => group.id)
+      );
+      if (ids.size)
+        await tx
+          .update(routingGroupRuntimeState)
+          .set({ status: 'degraded', reason })
+          .where(inArray(routingGroupRuntimeState.groupId, [...ids]))
+          .execute();
+      await tx
+        .update(runtimeReconciliationState)
+        .set({ status: 'degraded', lastError: reason })
+        .where(eq(runtimeReconciliationState.id, 1))
+        .execute();
+    });
+    return (await this.get()).runtime;
   }
 
   async prepare(
@@ -169,7 +209,7 @@ export class RoutingPolicyRuntimeService {
       pending.backupBasenames.length !== 1
     )
       fail('invalid_preparation');
-    await this.db.transaction(
+    this.preparedRegional = await this.db.transaction(
       async (tx) => {
         const state = await readState(tx);
         if (pending.bootstrap) {
@@ -192,6 +232,35 @@ export class RoutingPolicyRuntimeService {
           .set({ pending })
           .where(eq(routingPolicyRuntime.id, 1))
           .execute();
+        if (
+          state.applied &&
+          pending.plan.regionalVersions &&
+          !pending.withdrawal
+        ) {
+          const [raw] = await tx
+            .select({
+              previousBytes: sql<string>`cast(${routingPolicyRuntime.applied} as text)`,
+            })
+            .from(routingPolicyRuntime)
+            .where(eq(routingPolicyRuntime.id, 1))
+            .execute();
+          const pendingBytes = JSON.stringify(pending);
+          if (
+            raw &&
+            Buffer.byteLength(raw.previousBytes) +
+              Buffer.byteLength(pendingBytes) <=
+              8 * 1024 * 1024
+          )
+            return {
+              identity: pending,
+              backup: pending.backupBasenames[0]!,
+              revision: pending.revision,
+              fingerprint: pending.fingerprint,
+              previousBytes: raw.previousBytes,
+              pendingBytes,
+              appliedRevision: state.runtime.appliedRevision,
+            };
+        }
       },
       { behavior: 'immediate' }
     );
@@ -200,6 +269,42 @@ export class RoutingPolicyRuntimeService {
 
   async advance(expected: TransitionIdentity, from: Stage, to: Stage) {
     if (followingStage[from] !== to) fail('invalid_stage_change');
+    const prepared = this.preparedRegional;
+    if (
+      prepared &&
+      expected === prepared.identity &&
+      expected.revision === prepared.revision &&
+      expected.fingerprint === prepared.fingerprint &&
+      expected.backupBasenames.length === 1 &&
+      expected.backupBasenames[0] === prepared.backup
+    ) {
+      // Match both complete records and the original version/revision evidence
+      // in the same atomic statement. A caller-provided digest alone cannot
+      // authorize advancing a record that changed under the coordinator.
+      const row = routingPolicyRuntime;
+      const result = await this.db
+        .update(row)
+        .set({ pending: sql`json_set(${row.pending}, '$.stage', ${to})` })
+        .where(
+          and(
+            eq(row.id, 1),
+            sql`${row.applied} = ${prepared.previousBytes}`,
+            sql`${row.pending} = json_set(${prepared.pendingBytes}, '$.stage', ${from})`,
+            sql`(select ${general.routingPolicyVersion} from ${general} where ${general.id} = 1) = 2`,
+            sql`exists (select 1 from ${runtimeReconciliationState} where ${runtimeReconciliationState.id} = 1
+               and ${runtimeReconciliationState.appliedRevision} = ${prepared.appliedRevision}
+               and ${runtimeReconciliationState.desiredRevision} = ${prepared.revision})`
+          )
+        )
+        .execute();
+      if (result.rowsAffected === 1) {
+        const next = JSON.parse(
+          prepared.pendingBytes
+        ) as PendingPolicyTransition;
+        next.stage = to;
+        return next;
+      }
+    }
     return this.db.transaction(
       async (tx) => {
         const state = await readState(tx);

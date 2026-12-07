@@ -137,8 +137,13 @@ function parse(
   return { fields, peers };
 }
 
+// Cache only successfully parsed public prefix strings. Complete, freshly
+// observed AWG output must still match byte-for-byte before this can help.
+const largePrefixLists = new Map<string, string[]>();
 function canonicalPrefixes(value: string) {
-  return [
+  const cached = largePrefixLists.get(value);
+  if (cached) return cached;
+  const result = [
     ...new Set(
       value
         .split(',')
@@ -147,6 +152,12 @@ function canonicalPrefixes(value: string) {
         .map((p) => normalizeCidr(p))
     ),
   ].sort();
+  if (value.length > 4096 && value.length <= 512 * 1024) {
+    if (largePrefixLists.size >= 8)
+      largePrefixLists.delete(largePrefixLists.keys().next().value!);
+    largePrefixLists.set(value, result);
+  }
+  return result;
 }
 function integer(
   value: string | undefined,

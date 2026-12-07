@@ -1,3 +1,4 @@
+import { RegionalControlUnavailableError } from '#server/utils/nativeRouting';
 import type {
   PolicyPublicationTransaction,
   RoutingPolicyRuntimeService,
@@ -81,6 +82,27 @@ export type PolicyTransitionResult =
     }
   | { status: 'failed'; guarded: boolean; errorCode: string };
 
+// A missing classifier has closed the regional winners through the independent
+// fallback. Reopening those paths requires their complete directional closure.
+function regionalRepairGuard(
+  plan: AppliedRoutingPolicyPlan,
+  protectedPaths: readonly RoutingGuardScope[]
+) {
+  if (!plan.regionalVersions)
+    throw new RoutingPolicyJournalError('regional_repair_baseline_missing');
+  const regional = new Set(
+    plan.groups.filter((g) => g.regional).map((g) => g.id)
+  );
+  const fallback = {
+    ...plan,
+    programs: plan.programs.map((p) => ({
+      ...p,
+      branches: p.branches.filter((b) => !regional.has(b.groupId)),
+    })),
+  };
+  return buildRoutingPolicyTransition(fallback, plan, { protectedPaths });
+}
+
 async function ensureGuard(
   deps: PolicyRecoveryDependencies,
   guard: RoutingGuardPlan,
@@ -147,6 +169,15 @@ export async function restorePendingRoutingPolicy(
   const guard = buildRoutingGuard(pending.guardScopes, {
     protectedPaths: deps.protectedPaths,
   });
+  if (pending.repairMissingClassifier) {
+    const closure = new Set(guard.scopes.map((s) => JSON.stringify(s)));
+    if (
+      regionalRepairGuard(previous.plan, deps.protectedPaths).scopes.some(
+        (s) => !closure.has(JSON.stringify(s))
+      )
+    )
+      throw new RoutingPolicyJournalError('regional_repair_guard_incomplete');
+  }
   if (pending.withdrawal)
     return completePendingWithdrawal(deps, pending, previous, guard);
   try {
@@ -176,7 +207,11 @@ export async function restorePendingRoutingPolicy(
     await deps.guard.verify(guard);
     await deps.executor.apply(previousLinux, {
       previousPlan: targetLinux,
-      guardedTransition: { guard, knownPlans: [targetLinux] },
+      guardedTransition: {
+        guard,
+        knownPlans: [targetLinux],
+        repairMissingClassifier: pending.repairMissingClassifier,
+      },
     });
     await deps.verifyManagedState(previous.plan, guard, 'previous');
     await deps.executor.verify(previousLinux, guard);
@@ -249,8 +284,14 @@ async function completePendingWithdrawal(
     await deps.verifyManagedState(pending.plan, guard, 'target');
     await deps.journal.advance(pending, 'guarded', 'peers');
     await deps.executor.apply(targetLinux, {
-      previousPlan: previousLinux,
-      guardedTransition: { guard, knownPlans: [previousLinux] },
+      previousPlan: pending.withdrawal?.resetNamespace
+        ? undefined
+        : previousLinux,
+      guardedTransition: {
+        guard,
+        knownPlans: pending.withdrawal?.resetNamespace ? [] : [previousLinux],
+        repairMissingClassifier: pending.repairMissingClassifier,
+      },
     });
     await deps.journal.advance(pending, 'peers', 'classified');
     await deps.verifyManagedState(pending.plan, guard, 'target');
@@ -283,10 +324,12 @@ export async function applyGuardedRoutingPolicy(
   value: RoutingPolicyJournal,
   {
     forcePeerIds = new Set<string>(),
+    repairMissingClassifier = false,
     bootstrap,
     withdrawal,
   }: {
     forcePeerIds?: ReadonlySet<string>;
+    repairMissingClassifier?: boolean;
     bootstrap?: PolicyBootstrapBaseline;
     withdrawal?: PendingPolicyTransition['withdrawal'];
   } = {}
@@ -325,10 +368,23 @@ export async function applyGuardedRoutingPolicy(
       ))
   )
     throw new RoutingPolicyJournalError('withdrawal_configuration_changed');
-  const guard = buildRoutingPolicyTransition(previous.plan, target.plan, {
-    protectedPaths: deps.protectedPaths,
-    forcePeerIds,
-  });
+  const transitionGuard = buildRoutingPolicyTransition(
+    previous.plan,
+    target.plan,
+    {
+      protectedPaths: deps.protectedPaths,
+      forcePeerIds,
+    }
+  );
+  const guard = repairMissingClassifier
+    ? buildRoutingGuard(
+        [
+          ...transitionGuard.scopes,
+          ...regionalRepairGuard(previous.plan, deps.protectedPaths).scopes,
+        ],
+        { protectedPaths: deps.protectedPaths }
+      )
+    : transitionGuard;
   const previousLinux = validatedBootstrap
       ? buildRoutingPlan(validatedBootstrap)
       : renderRoutingPolicyLinux(previous.plan),
@@ -336,11 +392,13 @@ export async function applyGuardedRoutingPolicy(
   try {
     await deps.preflightManagedState(previous.plan, target.plan);
     await deps.executor.prepare(targetLinux, {
-      previousPlan: previousLinux,
-      knownPlans: [previousLinux],
+      previousPlan: withdrawal?.resetNamespace ? undefined : previousLinux,
+      knownPlans: withdrawal?.resetNamespace ? [] : [previousLinux],
+      repairMissingClassifier,
     });
     await deps.guard.prepare(guard, null);
-  } catch {
+  } catch (error) {
+    if (error instanceof RegionalControlUnavailableError) throw error;
     throw new RoutingPolicyJournalError('preflight_failed');
   }
   const interfaces = [
@@ -360,6 +418,7 @@ export async function applyGuardedRoutingPolicy(
     pending = await deps.journal.prepare(
       {
         ...target,
+        ...(repairMissingClassifier ? { repairMissingClassifier: true } : {}),
         ...(validatedBootstrap ? { bootstrap: validatedBootstrap } : {}),
         ...(withdrawal ? { withdrawal } : {}),
         stage: 'prepared',
@@ -384,13 +443,25 @@ export async function applyGuardedRoutingPolicy(
     await deps.guard.verify(guard);
     await deps.verifyManagedState(target.plan, guard, 'target');
     await deps.journal.advance(pending, 'guarded', 'peers');
+    const classified = async () => {
+      await deps.journal.advance(pending, 'peers', 'classified');
+      await deps.verifyManagedState(target.plan, guard, 'target');
+    };
     await deps.executor.apply(targetLinux, {
-      previousPlan: previousLinux,
-      guardedTransition: { guard, knownPlans: [previousLinux] },
+      previousPlan: withdrawal?.resetNamespace ? undefined : previousLinux,
+      guardedTransition: {
+        guard,
+        knownPlans: withdrawal?.resetNamespace ? [] : [previousLinux],
+        repairMissingClassifier,
+        ...(targetLinux.nativeClassifier ? { onClassified: classified } : {}),
+      },
     });
-    await deps.journal.advance(pending, 'peers', 'classified');
-    await deps.verifyManagedState(target.plan, guard, 'target');
-    await deps.executor.verify(targetLinux, guard);
+    // For a regional generation the executor performed its mandatory complete
+    // Linux readback after the classified callback and the last Linux write.
+    if (!targetLinux.nativeClassifier) {
+      await classified();
+      await deps.executor.verify(targetLinux, guard);
+    }
     await deps.journal.advance(pending, 'classified', 'verified');
     await deps.journal.finishApplied(pending, async (tx) => {
       await deps.guard.remove(guard);

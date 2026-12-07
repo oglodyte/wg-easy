@@ -8,6 +8,10 @@ import {
   policyPeerId,
   PolicyValidationError,
 } from '#server/utils/routingPolicy';
+import {
+  reserveRegionalZones,
+  type RegionalZone,
+} from '#server/utils/regionalConntrack';
 import { RoutingKernelNamespaceSchema } from '#server/utils/routingPolicyKernelContext';
 import type {
   AppliedRoutingPolicyPlan,
@@ -41,6 +45,7 @@ export function routingPolicyRuntimeFingerprint(
 export function specializeRoutingPolicy(
   snapshot: PolicySnapshot,
   {
+    retainedZones,
     selectedExitClientIds,
     enabledInterfaceIds,
     upInterfaceIds,
@@ -49,6 +54,7 @@ export function specializeRoutingPolicy(
     namespaceId,
     hooksAppliedInterfaceIds,
   }: {
+    retainedZones?: readonly RegionalZone[];
     selectedExitClientIds: ReadonlyMap<number, number | null>;
     enabledInterfaceIds: ReadonlySet<string>;
     upInterfaceIds: ReadonlySet<string>;
@@ -147,6 +153,9 @@ export function specializeRoutingPolicy(
       return {
         id: g.id,
         routingSlot: g.routingSlot,
+        ...(g.enabled && g.destinationCountries?.length
+          ? { regional: true as const }
+          : {}),
         natEnabled: g.natEnabled,
         enabled: g.enabled,
         allExitsDownPolicy: g.allExitsDownPolicy,
@@ -164,7 +173,19 @@ export function specializeRoutingPolicy(
       };
     });
   const groupById = new Map(groups.map((g) => [g.id, g]));
+  const referenced = new Set(
+    snapshot.groups
+      .filter((g) => g.enabled)
+      .flatMap((g) => g.destinationCountries ?? [])
+  );
+  const regionalVersions = snapshot.regionalSnapshots
+    ?.filter((s) => referenced.has(s.country))
+    .map(({ country, digest }) => ({ country, digest }))
+    .sort((a, b) => a.country.localeCompare(b.country));
+  const zones = reserveRegionalZones(snapshot, retainedZones);
   const plan: AppliedRoutingPolicyPlan = {
+    ...(zones.length ? { regionalZones: zones } : {}),
+    ...(regionalVersions?.length ? { regionalVersions } : {}),
     version: 2,
     ...(namespaceId !== undefined ? { namespaceId } : {}),
     clientFirewall: structuredClone(clientFirewall),

@@ -28,7 +28,10 @@ export function validateProposedRoutingState(
   assertRoutingPolicyVersion1(version);
   const assigned = new Map<number, number>();
   for (const group of state.groups) {
-    if (group.excludedIpv4Prefixes?.length)
+    if (
+      group.excludedIpv4Prefixes?.length ||
+      group.destinationCountries?.length
+    )
       throw new PolicyValidationError('policy_version_required', {
         groupIds: [group.id],
       });

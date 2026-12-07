@@ -14,7 +14,13 @@ export type PolicyClient = {
   enabled: boolean;
   serverAllowedIps: readonly string[];
 };
+export type RegionalSnapshot = {
+  country: string;
+  digest: string;
+  prefixes: readonly string[];
+};
 export type PolicyGroup = {
+  destinationCountries?: readonly string[];
   id: number;
   name: string;
   routingSlot: number;
@@ -27,6 +33,7 @@ export type PolicyGroup = {
   exits: readonly { clientId: number; enabled: boolean; priority: number }[];
 };
 export type PolicySnapshot = {
+  regionalSnapshots?: readonly RegionalSnapshot[];
   interfaces: readonly PolicyInterface[];
   clients: readonly PolicyClient[];
   groups: readonly PolicyGroup[];
@@ -37,6 +44,7 @@ export type PolicyCell = {
   groupId: number;
   originalPrefix: string;
   specificity: number;
+  origins?: string[];
 };
 export type PolicySource = {
   clientId: number;
@@ -111,6 +119,8 @@ export type PolicyClientFirewall = {
 
 /** Last verified runtime state only; never persist the static candidate proof. */
 export type AppliedRoutingPolicyPlan = {
+  regionalZones?: { id: number; translation: string }[];
+  regionalVersions?: { country: string; digest: string }[];
   version: 2;
   namespaceId?: string;
   clientFirewall: PolicyClientFirewall;
@@ -133,6 +143,7 @@ export type AppliedRoutingPolicyPlan = {
   }[];
   groups: {
     id: number;
+    regional?: true;
     routingSlot: number;
     enabled: boolean;
     allExitsDownPolicy: 'block' | 'host';
@@ -157,6 +168,7 @@ export type RoutingPolicyJournal = {
   plan: AppliedRoutingPolicyPlan;
 };
 export type RoutingPolicyGuardScope = {
+  region?: { field: 'source' | 'destination'; additional: string[] };
   direction: 'input' | 'forward' | 'output';
   inputInterface?: string;
   outputInterface?: string;
@@ -188,6 +200,7 @@ export type PolicyBootstrapBaseline = {
   peers: AppliedRoutingPolicyPlan['peers'];
 };
 export type PendingPolicyTransition = RoutingPolicyJournal & {
+  repairMissingClassifier?: true;
   bootstrap?: PolicyBootstrapBaseline;
   withdrawal?: {
     unavailableInterfaceIds: string[];

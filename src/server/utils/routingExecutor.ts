@@ -1,6 +1,13 @@
+import { checkRegionalZones } from '#server/utils/regionalConntrack';
+import { NativeRouting } from '#server/utils/nativeRouting';
 import { execFile } from '#server/utils/cmd';
 import {
+  FWMARK_MASK,
   ROUTING_MARK_CHAIN,
+  SITE_TO_SITE_TABLE_ID,
+  ROUTING_TABLE_BASE,
+  ROUTING_SLOT_MIN,
+  ROUTING_SLOT_MAX,
   ROUTING_NAT_CHAIN,
   ROUTING_OWNER_COMMENT,
   ROUTING_PROGRAM_CHAIN_PREFIX,
@@ -8,13 +15,15 @@ import {
   formatMark,
   isOwnedRoutingRoute,
   isOwnedRoutingRule,
+  isRoutingPriority,
+  isRoutingTable,
   preflightRoutingOwnership,
   type ObservedMarkUse,
   type ObservedPolicyRule,
   type ObservedRoute,
   type ObservedRoutingChain,
   type ObservedRoutingState,
-  type PlannedPolicyRule,
+  routeCommand,
   type RoutingPlan,
 } from '#server/utils/routing';
 import {
@@ -40,7 +49,7 @@ export type RoutingApplyPhase =
 type RunCommand = (
   executable: string,
   args?: readonly string[],
-  options?: { input?: string; log?: boolean | string }
+  options?: { input?: string; log?: boolean | string; maxOutputBytes?: number }
 ) => Promise<string>;
 
 type ApplyOptions = {
@@ -49,6 +58,9 @@ type ApplyOptions = {
   guardedTransition?: {
     guard: RoutingGuardPlan;
     knownPlans: readonly RoutingPlan[];
+    repairMissingClassifier?: boolean;
+    /** Verify managed peers and filters after all writes, before final Linux readback. */
+    onClassified?: () => Promise<void>;
   };
 };
 
@@ -91,16 +103,53 @@ function parseJsonArray(output: string): Record<string, unknown>[] {
   );
 }
 
-function parseRules(output: string, family: 4 | 6): ObservedPolicyRule[] {
+function parseRules(
+  output: string,
+  family: 4 | 6,
+  strict = false
+): ObservedPolicyRule[] {
   return parseJsonArray(output).flatMap((item) => {
     const priority = numeric(item.priority ?? item.pref);
     const table = numeric(item.table);
-    if (priority === undefined || table === undefined) return [];
     const mark = parseMark(
       item.fwmark !== undefined && item.fwmask !== undefined
         ? `${String(item.fwmark)}/${String(item.fwmask)}`
         : item.fwmark
     );
+    if (
+      strict &&
+      ((priority !== undefined && isRoutingPriority(priority)) ||
+        (table !== undefined && isRoutingTable(table)) ||
+        (mark?.mask ?? 0) & FWMARK_MASK)
+    ) {
+      const allowed = [
+        'family',
+        'priority',
+        'pref',
+        'src',
+        'dst',
+        'fwmark',
+        'fwmask',
+        'protocol',
+        'table',
+        'action',
+        'flags',
+      ];
+      if (
+        priority === undefined ||
+        table === undefined ||
+        Object.keys(item).some((key) => !allowed.includes(key)) ||
+        (item.src !== undefined && item.src !== 'all') ||
+        (item.dst !== undefined && item.dst !== 'all') ||
+        (item.action !== undefined && item.action !== 'to_tbl') ||
+        (item.flags !== undefined &&
+          (!Array.isArray(item.flags) || item.flags.length > 0))
+      )
+        throw new RoutingOwnershipConflictError(
+          'Unsupported policy rule in the regional routing range'
+        );
+    }
+    if (priority === undefined || table === undefined) return [];
     return [
       {
         family,
@@ -136,6 +185,28 @@ function parseRoutes(output: string, family: 4 | 6): ObservedRoute[] {
         ...(typeof item.dev === 'string' ? { device: item.dev } : {}),
       },
     ];
+  });
+}
+
+function parseRegionalRoutes(output: string): ObservedRoute[] {
+  if (!output) return [];
+  return output.split('\n').map((line) => {
+    const fields =
+      /^(4|6) ([0-9]+) ([0-9]+) ([bu]) ([0-9a-f.:]+\/[0-9]{1,3}) ([A-Za-z0-9_.-]+)$/.exec(
+        line
+      );
+    if (!fields)
+      throw new RoutingOwnershipConflictError(
+        'Unsupported route attributes in a reserved routing table'
+      );
+    return {
+      family: fields[1] === '4' ? 4 : 6,
+      table: Number(fields[2]),
+      protocol: Number(fields[3]),
+      type: fields[4] === 'b' ? 'unreachable' : 'unicast',
+      prefix: fields[5]!,
+      ...(fields[6] === '-' ? {} : { device: fields[6] }),
+    };
   });
 }
 
@@ -290,7 +361,7 @@ function renderRestoreDocument({
 function routeKey(route: {
   family: 4 | 6;
   table: number;
-  protocol: number;
+  protocol?: number;
   prefix: string;
   type?: 'unicast' | 'unreachable';
   device?: string;
@@ -305,12 +376,7 @@ function routeKey(route: {
   ].join(':');
 }
 
-function ruleKey(
-  rule: Pick<
-    PlannedPolicyRule,
-    'family' | 'priority' | 'table' | 'protocol' | 'fwmark' | 'mask'
-  >
-) {
+function ruleKey(rule: ObservedPolicyRule) {
   return [
     rule.family,
     rule.priority,
@@ -377,27 +443,71 @@ export class RoutingOwnershipConflictError extends Error {}
 
 export class RoutingExecutor {
   readonly #run: RunCommand;
+  readonly #native: NativeRouting;
+  #lastRegionalRoutes?: { bytes: string; routes: readonly ObservedRoute[] };
 
-  constructor(run: RunCommand = execFile) {
-    this.#run = run;
+  #regionalRoutes(bytes: string) {
+    if (this.#lastRegionalRoutes?.bytes === bytes)
+      return this.#lastRegionalRoutes.routes;
+    const routes = Object.freeze(
+      parseRegionalRoutes(bytes).map((route) => Object.freeze(route))
+    );
+    // Compare the entire fresh dump. A changed route goes through normal parsing.
+    this.#lastRegionalRoutes = { bytes, routes };
+    return routes;
   }
 
-  async observe(): Promise<ObservedRoutingState> {
+  constructor(run: RunCommand = execFile, native = new NativeRouting(run)) {
+    this.#run = run;
+    this.#native = native;
+  }
+
+  async observe(regional = false): Promise<ObservedRoutingState> {
     const [rules4, rules6, routes4, routes6, mangle, nat] = await Promise.all([
       this.#run('ip', ['-j', '-4', 'rule', 'show']),
       this.#run('ip', ['-j', '-6', 'rule', 'show']),
-      this.#run('ip', ['-j', '-4', 'route', 'show', 'table', 'all']),
-      this.#run('ip', ['-j', '-6', 'route', 'show', 'table', 'all']),
+      regional
+        ? this.#run(
+            '/usr/local/bin/wg-easy-regional-observe',
+            [
+              'routes',
+              String(SITE_TO_SITE_TABLE_ID),
+              String(ROUTING_TABLE_BASE + ROUTING_SLOT_MIN),
+              String(ROUTING_TABLE_BASE + ROUTING_SLOT_MAX),
+            ],
+            { log: false, maxOutputBytes: 8 * 1024 * 1024 }
+          )
+        : this.#run('ip', ['-j', '-4', 'route', 'show', 'table', 'all']),
+      regional
+        ? ''
+        : this.#run('ip', ['-j', '-6', 'route', 'show', 'table', 'all']),
       this.#run('iptables-save', ['-t', 'mangle']),
       this.#run('iptables-save', ['-t', 'nat']),
     ]);
     const iptables = parseIptablesState(mangle, nat);
     return {
-      policyRules: [...parseRules(rules4, 4), ...parseRules(rules6, 6)],
-      routes: [...parseRoutes(routes4, 4), ...parseRoutes(routes6, 6)],
+      policyRules: [
+        ...parseRules(rules4, 4, regional),
+        ...parseRules(rules6, 6, regional),
+      ],
+      routes: regional
+        ? this.#regionalRoutes(routes4)
+        : [...parseRoutes(routes4, 4), ...parseRoutes(routes6, 6)],
       ...iptables,
       rawIptables: { mangle, nat },
     };
+  }
+
+  async verifyRegionalClassifierAbsent() {
+    await this.#native.verify('wg_easy_regions', null);
+  }
+
+  async checkRegionalControl() {
+    const tables = await this.#native.inventory();
+    return tables.some(
+      (entry) =>
+        entry.table?.family === 'ip' && entry.table.name === 'wg_easy_regions'
+    );
   }
 
   async capabilityPreflight() {
@@ -453,15 +563,37 @@ export class RoutingExecutor {
     {
       previousPlan,
       knownPlans = [],
+      repairMissingClassifier = false,
     }: {
+      repairMissingClassifier?: boolean;
       previousPlan?: RoutingPlan;
       knownPlans?: readonly RoutingPlan[];
     } = {}
   ) {
+    if (repairMissingClassifier) {
+      if (!previousPlan?.nativeClassifier)
+        throw new RoutingOwnershipConflictError(
+          'No verified regional policy to repair'
+        );
+      // The independent fallback and every other route/rule must still match.
+      await this.verifyRegionalClassifierAbsent();
+      await this.verify(
+        { ...previousPlan, nativeClassifier: undefined },
+        null,
+        { regionalObservation: true }
+      );
+    } else if (previousPlan?.nativeClassifier || plan.nativeClassifier) {
+      await this.#native.verify(
+        'wg_easy_regions',
+        previousPlan?.nativeClassifier ?? null
+      );
+    }
     await this.#preparePlan(plan, {
       previousNatRules: previousPlan?.natChainRules,
       previousNatJump: previousPlan?.parentNatJump,
       knownPlans,
+      repairMissingClassifier,
+      admissionPlans: previousPlan ? [previousPlan] : knownPlans,
     });
   }
 
@@ -471,15 +603,23 @@ export class RoutingExecutor {
       previousNatRules = [],
       previousNatJump = null,
       knownPlans,
+      admissionPlans,
+      repairMissingClassifier = false,
     }: {
+      repairMissingClassifier?: boolean;
+      admissionPlans?: readonly RoutingPlan[];
       previousNatRules?: readonly string[][];
       previousNatJump?: string[] | null;
       knownPlans?: readonly RoutingPlan[];
     }
   ) {
     const strict = knownPlans !== undefined;
-    await this.capabilityPreflight();
-    const before = await this.observe();
+    const plans = [plan, ...(knownPlans ?? [])];
+    const nativeTransition = plans.some((p) => p.nativeClassifier);
+    const [before] = await Promise.all([
+      this.observe(nativeTransition),
+      this.capabilityPreflight(),
+    ]);
     if (
       !strict &&
       before.chains.some((c) => c.name.startsWith(ROUTING_PROGRAM_CHAIN_PREFIX))
@@ -502,8 +642,49 @@ export class RoutingExecutor {
       transitionNatRules.length > 0
         ? [plan.parentNatJump ?? previousNatJump!]
         : [];
-    const plans = [plan, ...(knownPlans ?? [])];
+    const native = this.#native;
+    const knownNative = plans.map((p) => p.nativeClassifier ?? null);
+    if (knownPlans?.length === 0 || repairMissingClassifier)
+      knownNative.push(null);
+    if (nativeTransition)
+      await native.replace(
+        'wg_easy_regions',
+        plan.nativeClassifier ?? null,
+        knownNative,
+        true
+      );
+
+    if (nativeTransition)
+      await checkRegionalZones(
+        this.#run,
+        plan.regionalZones ?? [],
+        (knownPlans ?? []).flatMap((p) => p.regionalZones ?? [])
+      );
+    const retainedRoutes = nativeTransition
+      ? new Set(
+          (admissionPlans ?? plans).flatMap((p) => p.routes.map(routeKey))
+        )
+      : null;
+    const retainedRules = nativeTransition
+      ? new Set(
+          (admissionPlans ?? plans).flatMap((p) => p.policyRules.map(ruleKey))
+        )
+      : null;
     const assertKnown = (state: ObservedRoutingState) => {
+      if (retainedRoutes && retainedRules) {
+        if (
+          !preflightRoutingOwnership(state).ok ||
+          state.routes.some(
+            (r) => isOwnedRoutingRoute(r) && !retainedRoutes.has(routeKey(r))
+          ) ||
+          state.policyRules.some(
+            (r) => isOwnedRoutingRule(r) && !retainedRules.has(ruleKey(r))
+          )
+        )
+          throw new RoutingOwnershipConflictError(
+            'Unrecognized route or rule in a reserved regional routing table'
+          );
+      }
       if (strict) {
         if (!state.rawIptables)
           throw new Error('Routing policy observation is unavailable');
@@ -524,27 +705,53 @@ export class RoutingExecutor {
           : [],
       observed: before,
     });
-    await this.#testRestore(transitionNatDocument);
-    await this.#testRestore(
-      renderRestoreDocument({
-        table: 'mangle',
-        chain: ROUTING_MARK_CHAIN,
-        rules: plan.markChainRules,
-        jumps: plan.parentMarkJumps.map(({ args }) => args),
-        observed: before,
-        children: plan.classifier?.children,
-      })
-    );
-    await this.#testRestore(
-      renderRestoreDocument({
-        table: 'nat',
-        chain: ROUTING_NAT_CHAIN,
-        rules: plan.natChainRules,
-        jumps: plan.parentNatJump ? [plan.parentNatJump] : [],
-        observed: before,
-      })
-    );
-    return { before, transitionNatDocument, assertKnown };
+    // A snapshot-only refresh usually leaves both legacy tables byte-for-byte
+    // equivalent. Preserve them, including their counters, after full ownership
+    // verification. A cold, mixed or partially installed state takes the normal path.
+    let preserveLegacy = false;
+    if (
+      nativeTransition &&
+      before.rawIptables &&
+      transitionNatRules.length === plan.natChainRules.length
+    ) {
+      try {
+        assertRoutingPolicyChains(before.rawIptables, [plan], { final: true });
+        preserveLegacy = true;
+      } catch {
+        // The earlier multi-generation check established ownership.
+      }
+    }
+    if (!preserveLegacy) {
+      await this.#testRestore(transitionNatDocument);
+      await this.#testRestore(
+        renderRestoreDocument({
+          table: 'mangle',
+          chain: ROUTING_MARK_CHAIN,
+          rules: plan.markChainRules,
+          jumps: plan.parentMarkJumps.map(({ args }) => args),
+          observed: before,
+          children: plan.classifier?.children,
+        })
+      );
+      await this.#testRestore(
+        renderRestoreDocument({
+          table: 'nat',
+          chain: ROUTING_NAT_CHAIN,
+          rules: plan.natChainRules,
+          jumps: plan.parentNatJump ? [plan.parentNatJump] : [],
+          observed: before,
+        })
+      );
+    }
+    return {
+      before,
+      preserveLegacy,
+      transitionNatDocument,
+      assertKnown,
+      nativeTransition,
+      native,
+      knownNative,
+    };
   }
 
   async #applyOnce(
@@ -563,73 +770,117 @@ export class RoutingExecutor {
       guardedTransition?: ApplyOptions['guardedTransition'];
     }
   ) {
-    const { before, transitionNatDocument, assertKnown } =
-      await this.#preparePlan(plan, {
-        previousNatRules,
-        previousNatJump,
-        knownPlans: guardedTransition?.knownPlans,
-      });
-    const checkpoint = async (phase: RoutingApplyPhase) => {
+    const {
+      before,
+      preserveLegacy,
+      transitionNatDocument,
+      assertKnown,
+      nativeTransition,
+      native,
+      knownNative,
+    } = await this.#preparePlan(plan, {
+      previousNatRules,
+      previousNatJump,
+      knownPlans: guardedTransition?.knownPlans,
+      repairMissingClassifier: guardedTransition?.repairMissingClassifier,
+    });
+    const checkpoint = async (phase: RoutingApplyPhase, changed = true) => {
       await afterPhase?.(phase);
-      if (guardedTransition)
+      if (guardedTransition && (changed || afterPhase))
         await new RoutingGuard(this.#run).verify(guardedTransition.guard);
     };
-    if (guardedTransition)
-      await new RoutingGuard(this.#run).verify(guardedTransition.guard);
     await checkpoint('preflight');
 
-    for (const route of plan.routes) {
+    if (nativeTransition) {
+      const installed = new Set(
+        before.routes.filter(isOwnedRoutingRoute).map((r) => routeKey(r))
+      );
+      const changes = plan.routes.filter((r) => !installed.has(routeKey(r)));
       onMutation();
-      await this.#run(route.command.executable, route.command.args);
-    }
+      await this.#batchRoutes(changes.map((r) => routeCommand(r).args));
+    } else
+      for (const route of plan.routes) {
+        onMutation();
+        await this.#run(route.command.executable, route.command.args);
+      }
     await checkpoint('routes');
 
+    let rulesChanged = false;
     const existingRuleKeys = new Set(
       before.policyRules
         .filter(({ protocol }) => protocol === WG_EASY_ROUTE_PROTOCOL)
-        .map((rule) => ruleKey({ ...rule, protocol: WG_EASY_ROUTE_PROTOCOL }))
+        .map((rule) => ruleKey(rule))
     );
     for (const rule of plan.policyRules) {
       if (existingRuleKeys.has(ruleKey(rule))) continue;
+      rulesChanged = true;
       onMutation();
       await this.#run(rule.command.executable, rule.command.args);
     }
-    await checkpoint('rules');
+    await checkpoint('rules', rulesChanged);
 
     onMutation();
-    await this.#restore(transitionNatDocument);
-    await checkpoint('transition_nat');
+    if (!preserveLegacy) await this.#restore(transitionNatDocument);
+    await checkpoint('transition_nat', !preserveLegacy);
 
-    const afterNat = await this.observe();
+    const afterNat = await this.observe(nativeTransition);
     assertKnown(afterNat);
-    await this.#restore(
-      renderRestoreDocument({
-        table: 'mangle',
-        chain: ROUTING_MARK_CHAIN,
-        rules: plan.markChainRules,
-        jumps: plan.parentMarkJumps.map(({ args }) => args),
-        observed: afterNat,
-        children: plan.classifier?.children,
-      })
-    );
+    if (nativeTransition) {
+      const routes = new Set(
+        afterNat.routes.filter(isOwnedRoutingRoute).map((r) => routeKey(r))
+      );
+      const rules = new Set(
+        afterNat.policyRules.filter(isOwnedRoutingRule).map((r) => ruleKey(r))
+      );
+      if (
+        plan.routes.some((r) => !routes.has(routeKey(r))) ||
+        plan.policyRules.some((r) => !rules.has(ruleKey(r)))
+      ) {
+        throw new Error(
+          'Prepared regional policy routes or rules are incomplete'
+        );
+      }
+    }
+    if (preserveLegacy)
+      assertRoutingPolicyChains(afterNat.rawIptables!, [plan], { final: true });
+    else
+      await this.#restore(
+        renderRestoreDocument({
+          table: 'mangle',
+          chain: ROUTING_MARK_CHAIN,
+          rules: plan.markChainRules,
+          jumps: plan.parentMarkJumps.map(({ args }) => args),
+          observed: afterNat,
+          children: plan.classifier?.children,
+        })
+      );
+    if (nativeTransition)
+      await native.replace(
+        'wg_easy_regions',
+        plan.nativeClassifier ?? null,
+        knownNative,
+        false
+      );
     await checkpoint('mark_activation');
 
-    const afterMark = await this.observe();
-    assertKnown(afterMark);
-    await this.#restore(
-      renderRestoreDocument({
-        table: 'nat',
-        chain: ROUTING_NAT_CHAIN,
-        rules: plan.natChainRules,
-        jumps: plan.parentNatJump ? [plan.parentNatJump] : [],
-        observed: afterMark,
-      })
-    );
-    await checkpoint('final_nat');
+    if (!preserveLegacy) {
+      const afterMark = await this.observe(nativeTransition);
+      assertKnown(afterMark);
+      await this.#restore(
+        renderRestoreDocument({
+          table: 'nat',
+          chain: ROUTING_NAT_CHAIN,
+          rules: plan.natChainRules,
+          jumps: plan.parentNatJump ? [plan.parentNatJump] : [],
+          observed: afterMark,
+        })
+      );
+    }
+    await checkpoint('final_nat', !preserveLegacy);
 
     const desiredRoutes = new Set(plan.routes.map(routeKey));
     const desiredRules = new Set(plan.policyRules.map(ruleKey));
-    const afterActivation = await this.observe();
+    const afterActivation = await this.observe(nativeTransition);
     assertKnown(afterActivation);
     const retainedChildren = new Set(
       plan.classifier?.children.map((c) => c.name) ?? []
@@ -649,26 +900,18 @@ export class RoutingExecutor {
           '',
         ].join('\n')
       );
+    const staleRoutes: string[][] = [];
     for (const route of afterActivation.routes) {
-      if (
-        isOwnedRoutingRoute(route) &&
-        !desiredRoutes.has(
-          routeKey({
-            ...route,
-            protocol: WG_EASY_ROUTE_PROTOCOL,
-          })
-        )
-      ) {
-        await this.#run('ip', deleteRouteArgs(route));
+      if (isOwnedRoutingRoute(route) && !desiredRoutes.has(routeKey(route))) {
+        if (nativeTransition) staleRoutes.push(deleteRouteArgs(route));
+        else await this.#run('ip', deleteRouteArgs(route));
       }
     }
+    if (staleRoutes.length) await this.#batchRoutes(staleRoutes);
     const retainedRuleKeys = new Set<string>();
     for (const rule of afterActivation.policyRules) {
       if (!isOwnedRoutingRule(rule)) continue;
-      const key = ruleKey({
-        ...rule,
-        protocol: WG_EASY_ROUTE_PROTOCOL,
-      });
+      const key = ruleKey(rule);
       if (!desiredRules.has(key) || retainedRuleKeys.has(key)) {
         await this.#run('ip', deleteRuleArgs(rule));
       } else {
@@ -676,16 +919,40 @@ export class RoutingExecutor {
       }
     }
     await checkpoint('cleanup');
-
+    await guardedTransition?.onClassified?.();
     await this.verify(plan, guardedTransition?.guard);
     await checkpoint('verify');
   }
 
+  async #batchRoutes(commands: readonly string[][]) {
+    if (commands.length > 40000)
+      throw new Error('Regional route batch budget exceeded');
+    for (const family of ['-4', '-6']) {
+      const batch = commands.filter((args) => args[0] === family);
+      for (let i = 0; i < batch.length; i += 1024) {
+        const input =
+          batch
+            .slice(i, i + 1024)
+            .map((args) => {
+              if (
+                !args.slice(1).every((arg) => /^[a-zA-Z0-9_.:/-]+$/.test(arg))
+              )
+                throw new Error('Invalid route batch argument');
+              return args.slice(1).join(' ');
+            })
+            .join('\n') + '\n';
+        await this.#run('ip', [family, '-batch', '-'], { input, log: false });
+      }
+    }
+  }
   /** Read-only whole Linux verification; an explicit null requires guard absence. */
   async verify(
     plan: RoutingPlan,
     guard?: RoutingGuardPlan | null,
-    { allowUninstalledInactiveBaseline = false } = {}
+    {
+      allowUninstalledInactiveBaseline = false,
+      regionalObservation = false,
+    } = {}
   ) {
     if (plan.classifier && guard === undefined)
       throw new Error('Routing policy guard observation is required');
@@ -701,8 +968,19 @@ export class RoutingExecutor {
       plan.natChainRules.length === 0 &&
       plan.parentMarkJumps.length === 0 &&
       plan.parentNatJump === null;
-    if (guard !== undefined) await new RoutingGuard(this.#run).verify(guard);
-    const verified = await this.observe();
+    const native = this.#native;
+    const [verified] = await Promise.all([
+      this.observe(regionalObservation || !!plan.nativeClassifier),
+      guard === undefined
+        ? undefined
+        : new RoutingGuard(this.#run).verify(guard),
+      (plan.nativeClassifier || regionalObservation) && guard === null
+        ? native.verify('wg_easy_region_guard', null)
+        : undefined,
+      plan.nativeClassifier
+        ? native.verify('wg_easy_regions', plan.nativeClassifier)
+        : undefined,
+    ]);
     if (guard !== undefined) {
       if (!verified.rawIptables)
         throw new Error('Routing policy observation is unavailable');
@@ -722,16 +1000,10 @@ export class RoutingExecutor {
     }
     const ownedRoutes = verified.routes.filter(isOwnedRoutingRoute);
     const observedRouteKeys = new Set(
-      ownedRoutes.map((route) =>
-        routeKey({ ...route, protocol: WG_EASY_ROUTE_PROTOCOL })
-      )
+      ownedRoutes.map((route) => routeKey(route))
     );
     const ownedRules = verified.policyRules.filter(isOwnedRoutingRule);
-    const observedRuleKeys = new Set(
-      ownedRules.map((rule) =>
-        ruleKey({ ...rule, protocol: WG_EASY_ROUTE_PROTOCOL })
-      )
-    );
+    const observedRuleKeys = new Set(ownedRules.map((rule) => ruleKey(rule)));
     const ownedChainRules = verified.ownedChainRules ?? [];
     const observedChainRules = new Set(
       ownedChainRules.map(

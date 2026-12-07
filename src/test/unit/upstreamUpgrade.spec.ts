@@ -152,6 +152,9 @@ describe('upstream 15.5 upgrade boundary', () => {
           'utf8'
         )
       );
+      journal.entries = journal.entries.filter(
+        (entry: { idx: number }) => entry.idx <= 13
+      );
       const subset = path.join(root, 'subset');
       await fs.mkdir(path.join(subset, 'meta'), { recursive: true });
       for (const entry of journal.entries)

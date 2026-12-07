@@ -86,6 +86,7 @@ export type RoutingClientSummary = {
 };
 
 export type RoutingGroupAggregate = RoutingGroupType & {
+  destinationCountries: NonNullable<RoutingGroupInput['destinationCountries']>;
   exits: Array<
     RoutingGroupExitType & {
       client: RoutingClientSummary;

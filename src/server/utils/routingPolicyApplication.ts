@@ -1,7 +1,10 @@
 import fs from 'node:fs/promises';
 
+import { withRegionalObservations } from '../routing/regionalObservationScope';
+
 import type { DBServiceType } from '#db/sqlite';
 import type { PrivateDesiredRoutingGeneration } from '#db/repositories/runtime/generationSnapshot';
+import { RegionalControlUnavailableError } from '#server/utils/nativeRouting';
 import { LinuxManagedInterfaceDevices } from '#server/utils/managedInterfaceDevices';
 import {
   ManagedInterfaceTransition,
@@ -94,8 +97,20 @@ export class RoutingPolicyApplication {
 
   private async context(provider: Provider) {
     const generation =
-        await provider.routingGeneration.readPrivateDesiredGeneration(),
-      namespaceId = await this.ports.namespace(),
+      await provider.routingGeneration.readPrivateDesiredGeneration();
+    let classifierPresent = true;
+    if (
+      generation.policy.applied?.plan.regionalVersions ||
+      generation.policy.pending?.plan.regionalVersions
+    )
+      try {
+        classifierPresent = await this.ports.executor.checkRegionalControl();
+      } catch (error) {
+        if (error instanceof RegionalControlUnavailableError)
+          await provider.routingPolicy.markRegionalControlUnavailable();
+        throw error;
+      }
+    const namespaceId = await this.ports.namespace(),
       ids = new Set([
         ...generation.interfaces.map((i) => i.name),
         ...(generation.policy.applied?.plan.interfaces.map(
@@ -106,7 +121,19 @@ export class RoutingPolicyApplication {
         ) ?? []),
       ]),
       protectedPaths = await this.ports.management(ids);
-    return { generation, namespaceId, protectedPaths };
+    const missingClassifier =
+      !classifierPresent &&
+      !generation.policy.pending &&
+      !!generation.policy.applied?.plan.regionalVersions &&
+      generation.policy.applied.plan.namespaceId === namespaceId;
+    if (
+      missingClassifier &&
+      generation.policy.runtime.lastError !== 'regional_classifier_missing'
+    )
+      await provider.routingPolicy.markRegionalControlUnavailable(
+        'regional_classifier_missing'
+      );
+    return { generation, namespaceId, protectedPaths, missingClassifier };
   }
   private async configurations(ids: readonly string[]) {
     const result = new Map<string, string | null>();
@@ -215,6 +242,9 @@ export class RoutingPolicyApplication {
   ): PolicyRecoveryDependencies {
     const ports = this.ports,
       known = [previous.plan.clientFirewall, target.plan.clientFirewall],
+      preserveExact = !!(
+        previous.plan.regionalVersions || target.plan.regionalVersions
+      ),
       verify = (guard: Parameters<RoutingGuard['verify']>[0]) =>
         ports.guard.verify(guard);
     return {
@@ -231,12 +261,14 @@ export class RoutingPolicyApplication {
         );
         await ports.firewall.prepare(target.plan.clientFirewall, known, null, {
           allowAbsent,
+          preserveExact,
         });
       },
       applyManagedState: async (_plan, guard) => {
         await transition.apply(() => verify(guard));
         await ports.firewall.apply(target.plan.clientFirewall, known, guard, {
           allowAbsent,
+          preserveExact,
         });
       },
       beforeRestoreManagedState: async (_previous, _target, _backup, guard) =>
@@ -245,6 +277,7 @@ export class RoutingPolicyApplication {
         await transition.restorePrevious(() => verify(guard));
         await ports.firewall.apply(previous.plan.clientFirewall, known, guard, {
           allowAbsent,
+          preserveExact,
         });
       },
       completeWithdrawalManagedState: async (_previous, pending, guard) => {
@@ -258,14 +291,17 @@ export class RoutingPolicyApplication {
         await reopened.completeWithdrawal(() => verify(guard));
         await ports.firewall.apply(pending.plan.clientFirewall, known, guard, {
           allowAbsent,
+          preserveExact,
         });
       },
       verifyManagedState: async (plan, guard, configuration) => {
-        await transition.verify(configuration);
-        await ports.firewall.verify(plan.clientFirewall, guard, {
-          inspectIpv6: known.some((p) => p.enableIpv6),
-        });
-        await ports.guard.verify(guard, { families: [4, 6] });
+        await Promise.all([
+          transition.verify(configuration),
+          ports.firewall.verify(plan.clientFirewall, guard, {
+            inspectIpv6: known.some((p) => p.enableIpv6),
+          }),
+          ports.guard.verify(guard, { families: [4, 6] }),
+        ]);
       },
       validateConfig: async (id, file) =>
         ports.devices.validate(id, await fs.readFile(file, 'utf8')),
@@ -314,10 +350,21 @@ export class RoutingPolicyApplication {
         baseline.plan,
         pending.plan
       ),
-      result = await restorePendingRoutingPolicy(
-        this.dependencies(provider, context, previous, pending, transition, {
-          allowAbsent: !!pending.withdrawal?.resetNamespace,
-        })
+      result = await withRegionalObservations(
+        !!(previous.plan.regionalVersions || pending.plan.regionalVersions),
+        () =>
+          restorePendingRoutingPolicy(
+            this.dependencies(
+              provider,
+              context,
+              previous,
+              pending,
+              transition,
+              {
+                allowAbsent: !!pending.withdrawal?.resetNamespace,
+              }
+            )
+          )
       );
     if (result.status === 'failed')
       throw new RoutingPolicyJournalError(result.errorCode);
@@ -439,11 +486,17 @@ export class RoutingPolicyApplication {
         failures: new Map(failures),
       }
     );
-    return applyGuardedRoutingPolicy(deps, target, {
-      bootstrap,
-      withdrawal,
-      forcePeerIds: transition.forcePeerIds,
-    });
+    return withRegionalObservations(
+      !!(previous.plan.regionalVersions || target.plan.regionalVersions),
+      () =>
+        applyGuardedRoutingPolicy(deps, target, {
+          bootstrap,
+          withdrawal,
+          forcePeerIds: transition.forcePeerIds,
+          repairMissingClassifier:
+            context.missingClassifier && !withdrawal?.resetNamespace,
+        })
+    );
   }
 
   async reconcile(
@@ -482,12 +535,16 @@ export class RoutingPolicyApplication {
       previous = context.generation.policy.applied!;
     };
     if (previous.plan.namespaceId !== context.namespaceId) {
-      await verifyColdRoutingNamespace(this.ports, [
-        ...new Set([
-          ...previous.plan.interfaces.map((i) => i.interfaceId),
-          ...context.generation.interfaces.map((i) => i.name),
-        ]),
-      ]);
+      await verifyColdRoutingNamespace(
+        this.ports,
+        [
+          ...new Set([
+            ...previous.plan.interfaces.map((i) => i.interfaceId),
+            ...context.generation.interfaces.map((i) => i.name),
+          ]),
+        ],
+        !!previous.plan.regionalVersions
+      );
       await withdraw(
         new Set(previous.plan.interfaces.map((i) => i.interfaceId)),
         new Set(),

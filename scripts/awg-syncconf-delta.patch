@@ -1,0 +1,219 @@
+--- a/containers.h
++++ b/containers.h
+@@ -39,6 +39,7 @@
+ 		struct in6_addr ip6;
+ 	};
+ 	uint8_t cidr;
++	bool remove;
+ 	struct wgallowedip *next_allowedip;
+ };
+ 
+--- a/uapi/linux/linux/wireguard.h
++++ b/uapi/linux/linux/wireguard.h
+@@ -237,11 +237,14 @@
+ };
+ #define WGPEER_A_MAX (__WGPEER_A_LAST - 1)
+ 
++enum { WGALLOWEDIP_F_REMOVE_ME = 1U << 0 };
++
+ enum wgallowedip_attribute {
+ 	WGALLOWEDIP_A_UNSPEC,
+ 	WGALLOWEDIP_A_FAMILY,
+ 	WGALLOWEDIP_A_IPADDR,
+ 	WGALLOWEDIP_A_CIDR_MASK,
++	WGALLOWEDIP_A_FLAGS,
+ 	__WGALLOWEDIP_A_LAST
+ };
+ #define WGALLOWEDIP_A_MAX (__WGALLOWEDIP_A_LAST - 1)
+--- a/ipc-linux.h
++++ b/ipc-linux.h
+@@ -311,6 +311,8 @@
+ 				}
+ 				if (!mnl_attr_put_u8_check(nlh, SOCKET_BUFFER_SIZE, WGALLOWEDIP_A_CIDR_MASK, allowedip->cidr))
+ 					goto toobig_allowedips;
++				if (allowedip->remove && !mnl_attr_put_u32_check(nlh, SOCKET_BUFFER_SIZE, WGALLOWEDIP_A_FLAGS, WGALLOWEDIP_F_REMOVE_ME))
++					goto toobig_allowedips;
+ 				mnl_attr_nest_end(nlh, allowedip_nest);
+ 				allowedip_nest = NULL;
+ 			}
+--- a/ipc-uapi.h
++++ b/ipc-uapi.h
+@@ -147,7 +147,7 @@
+ 					continue;
+ 			} else
+ 				continue;
+-			fprintf(f, "allowed_ip=%s/%d\n", ip, allowedip->cidr);
++			fprintf(f, "allowed_ip=%s%s/%d\n", allowedip->remove ? "-" : "", ip, allowedip->cidr);
+ 		}
+ 	}
+ 	fprintf(f, "\n");
+--- a/wg.c
++++ b/wg.c
+@@ -22,6 +22,7 @@
+ 	{ "set", set_main, "Change the current configuration, add peers, remove peers, or change peers" },
+ 	{ "setconf", setconf_main, "Applies a configuration file to a WireGuard interface" },
+ 	{ "addconf", setconf_main, "Appends a configuration file to a WireGuard interface" },
++	{ "syncconf-delta", setconf_main, "Synchronizes peers using incremental AllowedIPs updates" },
+ 	{ "syncconf", setconf_main, "Synchronizes a configuration file to a WireGuard interface" },
+ 	{ "genkey", genkey_main, "Generates a new private key and writes it to stdout" },
+ 	{ "genpsk", genkey_main, "Generates a new preshared key and writes it to stdout" },
+--- a/setconf.c
++++ b/setconf.c
+@@ -16,6 +16,7 @@
+ struct pubkey_origin {
+ 	uint8_t *pubkey;
+ 	bool from_file;
++	struct wgpeer *peer;
+ };
+ 
+ static int pubkey_cmp(const void *first, const void *second)
+@@ -27,7 +28,82 @@
+ 	return a->from_file - b->from_file;
+ }
+ 
+-static bool sync_conf(struct wgdevice *file)
++
++/* Both UAPIs support owner-scoped removal of a single prefix. Replacing a
++ * large trie takes multiple netlink messages and temporarily loses unchanged
++ * routes. Build the exact symmetric difference before sending any updates. */
++struct prefix_origin {
++	const struct wgallowedip *ip;
++	bool desired;
++};
++
++static int prefix_cmp(const void *first, const void *second)
++{
++	const struct wgallowedip *a = ((const struct prefix_origin *)first)->ip;
++	const struct wgallowedip *b = ((const struct prefix_origin *)second)->ip;
++	if (a->family != b->family)
++		return (int)a->family - b->family;
++	if (a->cidr != b->cidr)
++		return (int)a->cidr - b->cidr;
++	return a->family == AF_INET ? memcmp(&a->ip4, &b->ip4, sizeof(a->ip4))
++		: memcmp(&a->ip6, &b->ip6, sizeof(a->ip6));
++}
++
++static bool diff_prefixes(struct wgpeer *desired, const struct wgpeer *current)
++{
++	struct wgallowedip *ip, *changes = NULL, *last = NULL, **tail = &changes;
++	size_t count = 0, i = 0;
++	for_each_wgallowedip(current, ip)
++		++count;
++	for_each_wgallowedip(desired, ip)
++		++count;
++	struct prefix_origin *sorted = calloc(count ? count : 1, sizeof(*sorted));
++	if (!sorted)
++		return false;
++	for_each_wgallowedip(current, ip)
++		sorted[i++] = (struct prefix_origin){ ip, false };
++	for_each_wgallowedip(desired, ip)
++		sorted[i++] = (struct prefix_origin){ ip, true };
++	qsort(sorted, count, sizeof(*sorted), prefix_cmp);
++	for (i = 0; i < count;) {
++		size_t end = i;
++		bool old = false, next = false;
++		do {
++			if (sorted[end++].desired)
++				next = true;
++			else
++				old = true;
++		} while (end < count && !prefix_cmp(&sorted[i], &sorted[end]));
++		if (old != next) {
++			*tail = malloc(sizeof(**tail));
++			if (!*tail) {
++				free(sorted);
++				while ((ip = changes)) {
++					changes = ip->next_allowedip;
++					free(ip);
++				}
++				return false;
++			}
++			**tail = *sorted[i].ip;
++			(*tail)->remove = !next;
++			(*tail)->next_allowedip = NULL;
++			last = *tail;
++			tail = &(*tail)->next_allowedip;
++		}
++		i = end;
++	}
++	free(sorted);
++	while ((ip = desired->first_allowedip)) {
++		desired->first_allowedip = ip->next_allowedip;
++		free(ip);
++	}
++	desired->first_allowedip = changes;
++	desired->last_allowedip = last;
++	desired->flags &= ~WGPEER_REPLACE_ALLOWEDIPS;
++	return true;
++}
++
++static bool sync_conf(struct wgdevice *file, bool incremental)
+ {
+ 	struct wgdevice *runtime;
+ 	struct wgpeer *peer;
+@@ -64,11 +140,13 @@
+ 
+ 	for_each_wgpeer(file, peer) {
+ 		pubkeys[i].pubkey = peer->public_key;
++		pubkeys[i].peer = peer;
+ 		pubkeys[i].from_file = true;
+ 		++i;
+ 	}
+ 	for_each_wgpeer(runtime, peer) {
+ 		pubkeys[i].pubkey = peer->public_key;
++		pubkeys[i].peer = peer;
+ 		pubkeys[i].from_file = false;
+ 		++i;
+ 	}
+@@ -91,6 +169,10 @@
+ 			file->first_peer = peer;
+ 			if (!file->last_peer)
+ 				file->last_peer = peer;
++		} else if (incremental && !diff_prefixes(pubkeys[i + 1].peer, pubkeys[i].peer)) {
++			free(pubkeys);
++			free_wgdevice(runtime);
++			return false;
+ 		}
+ 	}
+ 	free_wgdevice(runtime);
+@@ -135,8 +217,8 @@
+ 	strncpy(device->name, argv[1], IFNAMSIZ - 1);
+ 	device->name[IFNAMSIZ - 1] = '\0';
+ 
+-	if (!strcmp(argv[0], "syncconf")) {
+-		if (!sync_conf(device))
++	if (!strcmp(argv[0], "syncconf") || !strcmp(argv[0], "syncconf-delta")) {
++		if (!sync_conf(device, !strcmp(argv[0], "syncconf-delta")))
+ 			goto cleanup;
+ 	}
+ 
+--- a/wg-quick/linux.bash
++++ b/wg-quick/linux.bash
+@@ -48,6 +48,12 @@
+ 	INTERFACE="${BASH_REMATCH[2]}"
+ 	shopt -s nocasematch
+ 	while read -r line || [[ -n $line ]]; do
++		# AllowedIPs is passed verbatim to awg for every peer. Avoid Bash's
++		# whole-line extended glob trimming on a large regional prefix list.
++		if [[ $interface_section -eq 0 && $line =~ ^[[:space:]]*AllowedIPs[[:space:]]*= ]]; then
++			WG_CONFIG+="$line"$'\n'
++			continue
++		fi
+ 		stripped="${line%%\#*}"
+ 		key="${stripped%%=*}"; key="${key##*([[:space:]])}"; key="${key%%*([[:space:]])}"
+ 		value="${stripped#*=}"; value="${value##*([[:space:]])}"; value="${value%%*([[:space:]])}"
+@@ -335,9 +341,11 @@
+ 	done
+ 	set_mtu_up
+ 	set_dns
+-	for i in $(while read -r _ i; do for i in $i; do [[ $i =~ ^[0-9a-z:.]+/[0-9]+$ ]] && echo "$i"; done; done < <(awg show "$INTERFACE" allowed-ips) | sort -nr -k 2 -t /); do
+-		add_route "$i"
+-	done
++	if [[ $TABLE != off ]]; then
++		for i in $(while read -r _ i; do for i in $i; do [[ $i =~ ^[0-9a-z:.]+/[0-9]+$ ]] && echo "$i"; done; done < <(awg show "$INTERFACE" allowed-ips) | sort -nr -k 2 -t /); do
++			add_route "$i"
++		done
++	fi
+ 	execute_hooks "${POST_UP[@]}"
+ 	trap - INT TERM EXIT
+ }

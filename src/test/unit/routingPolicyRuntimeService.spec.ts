@@ -178,6 +178,36 @@ function deferred() {
 }
 
 describe('inactive durable policy transition service', () => {
+  test('regional stage changes compare the complete persisted plan through retries', async () => {
+    const { service, db } = await fixture();
+    const value = transition();
+    value.plan.groups[0]!.enabled = true;
+    value.plan.groups[0]!.regional = true;
+    value.plan.regionalVersions = ['AX', 'FR', 'RU'].map((country) => ({
+      country,
+      digest: 'b'.repeat(64),
+    }));
+    value.fingerprint = routingPolicyRuntimeFingerprint(value.plan);
+    const prepared = await service.prepare(value, record());
+    const fullRead = vi.spyOn(db, 'transaction');
+    const next = await service.advance(prepared, 'prepared', 'guarded');
+    expect(fullRead).not.toHaveBeenCalled();
+    fullRead.mockRestore();
+    expect(next.stage).toBe('guarded');
+    expect((await service.get()).pending?.stage).toBe('guarded');
+    await expect(
+      service.advance(prepared, 'prepared', 'guarded')
+    ).rejects.toThrow('stage_changed');
+    await db
+      .update(schema.routingPolicyRuntime)
+      .set({
+        pending: sql`json_set(${schema.routingPolicyRuntime.pending}, '$.plan.groups[0].routingSlot', 17)`,
+      })
+      .execute();
+    await expect(service.advance(prepared, 'guarded', 'peers')).rejects.toThrow(
+      'invalid_pending_transition'
+    );
+  });
   test('cold-namespace rebase CAS replaces the single pending backup without advancing any revision', async () => {
     const { db, service } = await fixture();
     const previous = record();

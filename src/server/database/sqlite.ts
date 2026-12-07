@@ -1,6 +1,10 @@
 import { createDebug } from 'obug';
 import { eq } from 'drizzle-orm';
 
+import { RegionalRefreshQueue } from '../routing/regionalRefreshQueue';
+
+import { RegionalStore } from './repositories/regional/service';
+
 import { GeneralService } from '#db/repositories/general/service';
 import { UserService } from '#db/repositories/user/service';
 import { UserConfigService } from '#db/repositories/userConfig/service';
@@ -55,6 +59,8 @@ class DBService {
   routingPolicy: RoutingPolicyRuntimeService;
   routingGeneration: RoutingGenerationSnapshotService;
   routingGroups: RoutingGroupService;
+  regional: RegionalStore;
+  regionalRefresh: RegionalRefreshQueue;
 
   constructor(db: DBType) {
     this.clients = new ClientService(db);
@@ -69,6 +75,11 @@ class DBService {
     this.routingPolicy = new RoutingPolicyRuntimeService(db);
     this.routingGeneration = new RoutingGenerationSnapshotService(db);
     this.routingGroups = new RoutingGroupService(db);
+    this.regional = new RegionalStore(db);
+    this.regionalRefresh = new RegionalRefreshQueue(this.regional, async () => {
+      const { default: wg } = await import('#server/utils/WireGuard');
+      return wg.requestReconcile('regional-snapshot-refresh');
+    });
   }
 }
 

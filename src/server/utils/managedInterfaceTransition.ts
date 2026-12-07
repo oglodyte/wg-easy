@@ -40,7 +40,11 @@ export type ManagedInterfaceDevices = {
   validate: (interfaceId: string, config: string) => Promise<void>;
   up: (interfaceId: string, config: string) => Promise<void>;
   down: (interfaceId: string, config: string) => Promise<void>;
-  sync: (interfaceId: string, config: string) => Promise<void>;
+  sync: (
+    interfaceId: string,
+    config: string,
+    incremental?: boolean
+  ) => Promise<void>;
   verifyRecoverable: (
     interfaceId: string,
     configs: readonly string[],
@@ -209,7 +213,8 @@ export class ManagedInterfaceTransition {
   private constructor(
     private readonly deps: Dependencies,
     private readonly entries: Entry[],
-    readonly intent: ManagedLifecycleIntent
+    readonly intent: ManagedLifecycleIntent,
+    private readonly incremental: boolean
   ) {
     this.candidateConfigurations = new Map(
       entries.map((e) => [e.interfaceId, e.target.config])
@@ -392,10 +397,15 @@ export class ManagedInterfaceTransition {
         ...(targetDefaultEgress ? { targetDefaultEgress } : {}),
       };
     });
-    const transition = new ManagedInterfaceTransition(deps, entries, {
-      interfaces: actions,
-      hooks: [],
-    });
+    const transition = new ManagedInterfaceTransition(
+      deps,
+      entries,
+      {
+        interfaces: actions,
+        hooks: [],
+      },
+      !!(previous.regionalVersions || target.regionalVersions)
+    );
     const movingOld: ManagedHookRule[] = [],
       movingTarget: ManagedHookRule[] = [],
       retained: ManagedHookRule[] = [];
@@ -462,7 +472,12 @@ export class ManagedInterfaceTransition {
         previous: generation(entry.interfaceId, entry.config),
         target: generation(entry.interfaceId, entry.candidate!),
       })),
-      result = new ManagedInterfaceTransition(deps, entries, intent),
+      result = new ManagedInterfaceTransition(
+        deps,
+        entries,
+        intent,
+        !!(previous.regionalVersions || target.regionalVersions)
+      ),
       old: ManagedHookRule[] = [],
       next: ManagedHookRule[] = [];
     verifyConfigPeers(previous, entries, 'previous');
@@ -660,7 +675,11 @@ export class ManagedInterfaceTransition {
           await this.phase(cursor, entry, 'target', 'postup', verifyGuard);
       } else if (action.targetUp && !sameConfig(entry.previous, entry.target))
         await this.mutate(verifyGuard, () =>
-          this.deps.devices.sync(entry.interfaceId, entry.target.config!)
+          this.deps.devices.sync(
+            entry.interfaceId,
+            entry.target.config!,
+            this.incremental
+          )
         );
     }
     await this.verify('target');
@@ -731,7 +750,11 @@ export class ManagedInterfaceTransition {
           await this.phase(cursor, entry, 'previous', 'postup', verifyGuard);
       } else if (action.previousUp && !sameConfig(entry.previous, entry.target))
         await this.mutate(verifyGuard, () =>
-          this.deps.devices.sync(entry.interfaceId, entry.previous.config!)
+          this.deps.devices.sync(
+            entry.interfaceId,
+            entry.previous.config!,
+            this.incremental
+          )
         );
     }
     await this.verify('previous');

@@ -8,3 +8,4 @@ export * from './repositories/routingGroup/schema';
 export * from './repositories/runtime/schema';
 export * from './repositories/user/schema';
 export * from './repositories/userConfig/schema';
+export * from './repositories/regional/schema';

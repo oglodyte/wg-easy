@@ -5,11 +5,15 @@ import path from 'node:path';
 
 import { createDebug } from 'obug';
 
+import { readRegionalObservation } from '../routing/regionalObservationScope';
+
 const CMD_DEBUG = createDebug('CMD');
 
 type CommandOptions = {
+  maxOutputBytes?: number;
   input?: string;
   log?: boolean | string;
+  signal?: AbortSignal;
 };
 
 function formatCommand(executable: string, args: readonly string[]) {
@@ -26,7 +30,7 @@ function formatCommand(executable: string, args: readonly string[]) {
 export function execFile(
   executable: string,
   args: readonly string[] = [],
-  { input, log = true }: CommandOptions = {}
+  { input, log = true, maxOutputBytes, signal }: CommandOptions = {}
 ) {
   if (typeof log === 'string') {
     CMD_DEBUG(`$ ${log}`);
@@ -37,19 +41,43 @@ export function execFile(
   if (process.platform !== 'linux') {
     return Promise.resolve('');
   }
+  if (input === undefined && !signal) {
+    const read = readRegionalObservation(executable, args, maxOutputBytes);
+    if (read) return read;
+  }
 
   return new Promise<string>((resolve, reject) => {
     const child = childProcess.spawn(executable, [...args], {
       shell: false,
       stdio: ['pipe', 'pipe', 'pipe'],
+      signal,
     });
     const stdout: Buffer[] = [];
     const stderr: Buffer[] = [];
 
-    child.stdout.on('data', (chunk: Buffer) => stdout.push(chunk));
-    child.stderr.on('data', (chunk: Buffer) => stderr.push(chunk));
+    let bytes = 0;
+    let overflow = false;
+    function collect(chunks: Buffer[], chunk: Buffer) {
+      if (overflow) return;
+      bytes += chunk.length;
+      if (maxOutputBytes !== undefined && bytes > maxOutputBytes) {
+        overflow = true;
+        child.kill('SIGKILL');
+        return;
+      }
+      chunks.push(chunk);
+    }
+    child.stdout.on('data', (chunk: Buffer) => collect(stdout, chunk));
+    child.stderr.on('data', (chunk: Buffer) => collect(stderr, chunk));
+    child.stdin.once('error', (error: NodeJS.ErrnoException) => {
+      if (error.code !== 'EPIPE' && !overflow) reject(error);
+    });
     child.once('error', reject);
     child.once('close', (code, signal) => {
+      if (overflow) {
+        reject(new Error('Command exceeded its observation budget'));
+        return;
+      }
       if (code === 0) {
         resolve(Buffer.concat(stdout).toString().trim());
         return;

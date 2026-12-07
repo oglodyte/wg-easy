@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 import { eq, lte } from 'drizzle-orm';
 
 import {
@@ -17,6 +19,10 @@ import type {
 } from './types';
 import { RoutingGroupPreviewSchema } from './types';
 
+import {
+  regionalFeed,
+  routingGroupCountry,
+} from '#db/repositories/regional/schema';
 import type { ClientType } from '#db/repositories/client/types';
 import { bumpDesiredRevision } from '#db/repositories/runtime/service';
 import { readProposedRoutingState } from '#db/repositories/runtime/policySnapshot';
@@ -40,12 +46,28 @@ import {
 import {
   explainCompiledRoutingPolicy,
   compiledRoutingWinnerExamples,
+  manualRegionalCoverage,
 } from '#server/utils/routingPolicyPreview';
 
 const ROUTING_EXECUTION_PENDING =
   'Routing execution is waiting for runtime reconciliation and verification.';
 
 type QueryDatabase = Pick<DBType, 'query'>;
+
+async function addGroupCountries(
+  tx: Parameters<Parameters<DBType['transaction']>[0]>[0],
+  groupId: number,
+  countries: NonNullable<RoutingGroupInput['destinationCountries']>
+) {
+  if (!countries.length) return;
+  await tx
+    .insert(regionalFeed)
+    .values(countries.map((country) => ({ country })))
+    .onConflictDoNothing();
+  await tx
+    .insert(routingGroupCountry)
+    .values(countries.map((country) => ({ groupId, country })));
+}
 
 type ValidationState = Awaited<ReturnType<typeof loadValidationState>>;
 
@@ -54,9 +76,24 @@ export class RoutingPolicyRevisionConflictError extends Error {
     super('Routing policy changed; refresh the preview before saving');
   }
 }
+function previewFingerprint(
+  snapshot: Awaited<ReturnType<typeof readProposedRoutingState>>['snapshot']
+) {
+  const fingerprint = compileRoutingPolicy(snapshot).fingerprint;
+  const versions = snapshot.regionalSnapshots?.map(({ country, digest }) => [
+    country,
+    digest,
+  ]);
+  return versions?.length
+    ? createHash('sha256')
+        .update(JSON.stringify([fingerprint, versions]))
+        .digest('hex')
+    : fingerprint;
+}
 async function assertSaveConditions(
   database: QueryDatabase,
-  conditions: RoutingGroupSaveConditions
+  conditions: RoutingGroupSaveConditions,
+  countries: RoutingGroupInput['destinationCountries']
 ) {
   if (
     conditions.expectedDesiredRevision === undefined &&
@@ -73,26 +110,32 @@ async function assertSaveConditions(
   )
     throw new RoutingPolicyRevisionConflictError(runtime.desiredRevision);
   if (conditions.expectedDesiredFingerprint !== undefined) {
-    const { snapshot } = await readProposedRoutingState(database);
-    if (
-      compileRoutingPolicy(snapshot).fingerprint !==
-      conditions.expectedDesiredFingerprint
-    )
+    const { snapshot } = await readProposedRoutingState(database, countries);
+    if (previewFingerprint(snapshot) !== conditions.expectedDesiredFingerprint)
       throw new RoutingPolicyRevisionConflictError(runtime.desiredRevision);
   }
 }
 
 async function loadValidationState(database: QueryDatabase) {
-  const [groups, exits, members, clients, interfaces, runtime, tombstones] =
-    await Promise.all([
-      database.query.routingGroup.findMany().execute(),
-      database.query.routingGroupExit.findMany().execute(),
-      database.query.routingGroupMember.findMany().execute(),
-      database.query.client.findMany().execute(),
-      database.query.wgInterface.findMany().execute(),
-      database.query.routingGroupRuntimeState.findMany().execute(),
-      database.query.routingSlotTombstone.findMany().execute(),
-    ]);
+  const [
+    groups,
+    exits,
+    members,
+    clients,
+    interfaces,
+    runtime,
+    tombstones,
+    countries,
+  ] = await Promise.all([
+    database.query.routingGroup.findMany().execute(),
+    database.query.routingGroupExit.findMany().execute(),
+    database.query.routingGroupMember.findMany().execute(),
+    database.query.client.findMany().execute(),
+    database.query.wgInterface.findMany().execute(),
+    database.query.routingGroupRuntimeState.findMany().execute(),
+    database.query.routingSlotTombstone.findMany().execute(),
+    database.query.routingGroupCountry.findMany().execute(),
+  ]);
   const general = await database.query.general.findFirst().execute();
   if (!general) throw new Error('General Config not found');
   if (general.routingPolicyVersion !== 2)
@@ -130,16 +173,21 @@ async function loadValidationState(database: QueryDatabase) {
     interfaces,
     runtime,
     tombstones,
+    countries,
     general,
   };
 }
 
 function persistedGroupInput(
   group: RoutingGroupType,
-  state: Pick<ValidationState, 'exits' | 'members'>
+  state: Pick<ValidationState, 'exits' | 'members' | 'countries'>
 ): RoutingGroupInput {
   return {
     name: group.name,
+    destinationCountries: state.countries
+      .filter((c) => c.groupId === group.id)
+      .map((c) => c.country)
+      .sort(),
     enabled: group.enabled,
     exits: state.exits
       .filter(({ groupId }) => groupId === group.id)
@@ -241,7 +289,7 @@ function validationIssues(
   const blockingIssues: RoutingValidationIssue[] = [];
   if (
     state.general.routingPolicyVersion === 1 &&
-    input.excludedIpv4Prefixes?.length
+    (input.excludedIpv4Prefixes?.length || input.destinationCountries?.length)
   ) {
     const issue: RoutingValidationIssue = {
       code: 'routing_policy_unavailable',
@@ -289,7 +337,8 @@ function validationIssues(
   if (
     input.memberClientIds.length === 0 ||
     enabledExitCount === 0 ||
-    input.routedIpv4Prefixes.length === 0
+    (input.routedIpv4Prefixes.length === 0 &&
+      !input.destinationCountries?.length)
   ) {
     issues.push({
       code: 'enabled_group_incomplete',
@@ -429,7 +478,8 @@ function buildAggregates(state: ValidationState): RoutingGroupAggregate[] {
     if (
       input.memberClientIds.length === 0 ||
       !input.exits.some(({ enabled }) => enabled) ||
-      input.routedIpv4Prefixes.length === 0
+      (input.routedIpv4Prefixes.length === 0 &&
+        !input.destinationCountries?.length)
     ) {
       addWarning(
         group.id,
@@ -490,6 +540,8 @@ function buildAggregates(state: ValidationState): RoutingGroupAggregate[] {
     .map((group) => {
       return {
         ...group,
+        destinationCountries:
+          inputByGroup.get(group.id)!.destinationCountries ?? [],
         exits: state.exits
           .filter(({ groupId }) => groupId === group.id)
           .sort(
@@ -512,6 +564,7 @@ function buildAggregates(state: ValidationState): RoutingGroupAggregate[] {
         runtime: runtimeByGroup.get(group.id) ?? null,
         validationWarnings: warningsByGroup.get(group.id) ?? [],
         baselineEditable:
+          !inputByGroup.get(group.id)?.destinationCountries?.length &&
           group.excludedIpv4Prefixes.length === 0 &&
           !state.members.some(
             (m) =>
@@ -552,9 +605,9 @@ export class RoutingGroupService {
       let desiredFingerprint: string | null = null;
       if (policy.version === 2) {
         try {
-          desiredFingerprint = compileRoutingPolicy(
+          desiredFingerprint = previewFingerprint(
             (await readProposedRoutingState(tx)).snapshot
-          ).fingerprint;
+          );
         } catch {
           /* Keep an invalid desired generation truthfully unavailable. */
         }
@@ -604,7 +657,7 @@ export class RoutingGroupService {
   ) {
     const input = RoutingGroupSchema.parse(rawInput);
     const { id, revision } = await this.#db.transaction(async (tx) => {
-      await assertSaveConditions(tx, conditions);
+      await assertSaveConditions(tx, conditions, input.destinationCountries);
       const state = await loadValidationState(tx);
       const { blockingIssues } = validationIssues(state, input, undefined);
       if (blockingIssues.length > 0) {
@@ -625,6 +678,7 @@ export class RoutingGroupService {
         .returning({ id: routingGroup.id })
         .execute();
       if (!created) throw new Error('Routing group was not created');
+      await addGroupCountries(tx, created.id, input.destinationCountries ?? []);
       if (input.exits.length > 0) {
         await tx
           .insert(routingGroupExit)
@@ -664,7 +718,7 @@ export class RoutingGroupService {
   ) {
     const input = RoutingGroupSchema.parse(rawInput);
     const revision = await this.#db.transaction(async (tx) => {
-      await assertSaveConditions(tx, conditions);
+      await assertSaveConditions(tx, conditions, input.destinationCountries);
       const state = await loadValidationState(tx);
       if (!state.groups.some(({ id: groupId }) => groupId === id)) {
         throw new RoutingGroupNotFoundError('Routing group not found');
@@ -688,6 +742,12 @@ export class RoutingGroupService {
         })
         .where(eq(routingGroup.id, id))
         .execute();
+      if (input.destinationCountries !== undefined) {
+        await tx
+          .delete(routingGroupCountry)
+          .where(eq(routingGroupCountry.groupId, id));
+        await addGroupCountries(tx, id, input.destinationCountries);
+      }
       await tx
         .delete(routingGroupExit)
         .where(eq(routingGroupExit.groupId, id))
@@ -739,7 +799,10 @@ export class RoutingGroupService {
     const request = RoutingGroupPreviewSchema.parse(rawInput);
     return this.#db.transaction(async (tx) => {
       const state = await loadValidationState(tx),
-        proposed = await readProposedRoutingState(tx),
+        proposed = await readProposedRoutingState(
+          tx,
+          request.group.destinationCountries
+        ),
         policy = await readRoutingPolicyStateInTransaction(tx);
       if (proposed.version !== 2)
         throw new PolicyValidationError('policy_version_required');
@@ -751,6 +814,12 @@ export class RoutingGroupService {
         throw new RoutingGroupNotFoundError('Routing group not found');
       const canonicalInput = {
         ...request.group,
+        destinationCountries:
+          request.group.destinationCountries ??
+          state.countries
+            .filter((c) => c.groupId === existing?.id)
+            .map((c) => c.country)
+            .sort(),
         excludedIpv4Prefixes:
           request.group.excludedIpv4Prefixes ??
           existing?.excludedIpv4Prefixes ??
@@ -781,9 +850,7 @@ export class RoutingGroupService {
         compiled = compileRoutingPolicy(snapshot);
       let desiredFingerprint: string | null = null;
       try {
-        desiredFingerprint = compileRoutingPolicy(
-          proposed.snapshot
-        ).fingerprint;
+        desiredFingerprint = previewFingerprint(proposed.snapshot);
       } catch {
         /* A safe proposal can repair an invalid saved generation. */
       }
@@ -798,12 +865,20 @@ export class RoutingGroupService {
         desiredRevision: policy.runtime.desiredRevision,
         desiredFingerprint,
         proposedFingerprint: compiled.fingerprint,
+        snapshotVersions: (proposed.snapshot.regionalSnapshots ?? []).map(
+          ({ country, digest }) => ({ country, digest })
+        ),
         proposalGroupId,
         newGroup: !existing,
         canonicalInput,
         counts: compiled.counts,
         bypassPrefixes: compiled.bypassPrefixes,
         groups: compiled.groups,
+        manualCoverage: manualRegionalCoverage(
+          canonicalInput.routedIpv4Prefixes,
+          canonicalInput.destinationCountries ?? [],
+          snapshot.regionalSnapshots ?? []
+        ),
         winnerExamples: compiledRoutingWinnerExamples(compiled),
         explanation:
           request.memberClientId !== undefined &&

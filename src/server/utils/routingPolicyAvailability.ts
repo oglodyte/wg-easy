@@ -84,6 +84,8 @@ export function deriveRoutingAvailabilityWithdrawal(
     throw new RoutingPolicyJournalError('invalid_availability_withdrawal');
   const plan = structuredClone(previous.plan);
   plan.namespaceId = namespaceId;
+  // No connection in a different network namespace can retain a prior NAT binding.
+  if (resetHooks) delete plan.regionalZones;
   for (const iface of plan.interfaces) {
     iface.hooksApplied =
       resetHooks || stopInterfaceIds.has(iface.interfaceId)

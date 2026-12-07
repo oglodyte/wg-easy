@@ -77,6 +77,48 @@ describe('strict inactive policy recovery records', () => {
     ).toBe(value.fingerprint);
     expect(parsePendingPolicyTransition(pending())).toEqual(pending());
   });
+  test('recovers a packed regional guard after SQLite reorders object fields', () => {
+    const guard = buildRoutingGuard(
+      [
+        {
+          direction: 'forward',
+          inputInterface: 'wg0',
+          source: '10.8.0.2/32',
+          destination: '8.8.4.0/24',
+          region: { field: 'destination', additional: ['8.8.8.0/24'] },
+        },
+      ],
+      { protectedPaths: [] }
+    );
+    const scope = guard.scopes[0]!;
+    const encoded = {
+      ...pending(),
+      guardScopes: [
+        {
+          region: scope.region,
+          destination: scope.destination,
+          source: scope.source,
+          inputInterface: scope.inputInterface,
+          direction: scope.direction,
+        },
+      ],
+    };
+    expect(
+      parsePendingPolicyTransition(JSON.parse(JSON.stringify(encoded)))
+        .guardScopes
+    ).toEqual(guard.scopes);
+    expect(() =>
+      parsePendingPolicyTransition({
+        ...encoded,
+        guardScopes: [
+          {
+            ...scope,
+            region: { field: 'destination', additional: [scope.destination] },
+          },
+        ],
+      })
+    ).toThrow('invalid_pending_transition');
+  });
   test('rejects secrets and unknown fields without echoing their values', () => {
     const value = fixture();
     let caught: unknown;
@@ -162,6 +204,17 @@ describe('strict inactive policy recovery records', () => {
         errorCode: 'backend private input here',
       })
     ).toThrow('invalid_pending_transition');
+  });
+  test('rejects a mismatched retained regional zone even with a matching fingerprint', () => {
+    const { plan, revision } = fixture();
+    plan.regionalZones = [{ id: 32768, translation: '10.1.0.1' }];
+    expect(() =>
+      parseRoutingPolicyJournal({
+        revision,
+        plan,
+        fingerprint: routingPolicyRuntimeFingerprint(plan),
+      })
+    ).toThrow('invalid_record');
   });
   test('accepts actual compiler-specialized peer/program evidence and rejects a corrupted action', () => {
     const result = specializeRoutingPolicy(

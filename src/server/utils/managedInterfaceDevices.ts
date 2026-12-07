@@ -140,14 +140,18 @@ export class LinuxManagedInterfaceDevices implements ManagedInterfaceDevices {
       }
     });
   }
-  async sync(interfaceId: string, config: string) {
+  async sync(interfaceId: string, config: string, incremental = false) {
     await this.safe(interfaceId, 'sync_failed', async () => {
       await this.withQuickConfig(interfaceId, config, async (file) => {
         const stripped = await this.run('awg-quick', ['strip', file], {
           log: false,
         });
         await withSecureInputFile(preparePeerSyncConfig(stripped), (input) =>
-          this.run('awg', ['syncconf', interfaceId, input], { log: false })
+          this.run(
+            'awg',
+            [incremental ? 'syncconf-delta' : 'syncconf', interfaceId, input],
+            { log: false }
+          )
         );
         verifyPeerSyncPresharedKeys(
           interfaceId,

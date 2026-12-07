@@ -56,8 +56,10 @@
           </div>
           <p class="mt-1 text-xs text-gray-500 dark:text-neutral-300">
             {{
-              group.routedIpv4Prefixes.join(', ') ||
-              $t('admin.routing.noPrefixes')
+              [
+                ...group.routedIpv4Prefixes,
+                ...(group.destinationCountries ?? []),
+              ].join(', ') || $t('admin.routing.noPrefixes')
             }}
           </p>
           <p class="mt-1 text-xs text-gray-500 dark:text-neutral-300">
@@ -133,6 +135,18 @@
 
             <FormGroup>
               <FormHeading>{{ $t('admin.routing.traffic') }}</FormHeading>
+              <RoutingRegionalDestinations
+                v-model="form.destinationCountries"
+                :has-default="
+                  parsePrefixList(includedText).includes('0.0.0.0/0')
+                "
+                @remove-default="
+                  includedText = parsePrefixList(includedText)
+                    .filter((p) => p !== '0.0.0.0/0')
+                    .join('\n')
+                "
+                @changed="refreshRouting()"
+              />
               <label for="routing-included">{{
                 $t('admin.routing.prefixes')
               }}</label>
@@ -458,6 +472,7 @@
 <script setup lang="ts">
 import type { TypedInternalResponse } from 'nitropack/types';
 
+import type { RegionalCountry } from '#shared/utils/regionalCountries';
 import {
   mutationErrorData,
   parsePrefixList,
@@ -492,6 +507,7 @@ type Group = {
   enabled: boolean;
   natEnabled: boolean;
   allExitsDownPolicy: 'block' | 'host';
+  destinationCountries: RegionalCountry[];
   routedIpv4Prefixes: string[];
   excludedIpv4Prefixes: string[];
   baselineEditable: boolean;
@@ -697,6 +713,7 @@ function blankForm(): Form {
     enabled: false,
     natEnabled: true,
     allExitsDownPolicy: 'block',
+    destinationCountries: [],
     routedIpv4Prefixes: ['0.0.0.0/0'],
     excludedIpv4Prefixes: [],
     exits: [],
@@ -724,6 +741,7 @@ function selectGroup(group: Group) {
     enabled: group.enabled,
     natEnabled: group.natEnabled,
     allExitsDownPolicy: group.allExitsDownPolicy,
+    destinationCountries: [...(group.destinationCountries ?? [])],
     routedIpv4Prefixes: [...group.routedIpv4Prefixes],
     excludedIpv4Prefixes: [...group.excludedIpv4Prefixes],
     exits: group.exits.map(({ clientId, priority, enabled }) => ({

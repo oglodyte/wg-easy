@@ -1,11 +1,19 @@
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 
+import {
+  checkRegionalZones,
+  reserveRegionalZones,
+} from '#server/utils/regionalConntrack';
 import {
   compileRoutingPolicy,
   policyRangeCidrs,
   PolicyValidationError,
   POLICY_LIMITS,
 } from '#server/utils/routingPolicy';
+import {
+  indexRegionalSnapshots,
+  normalizeRegionalSnapshot,
+} from '#server/utils/regionalSnapshots';
 import { validateProposedRoutingState } from '#server/utils/routingPolicyValidation';
 import type {
   PolicyClient,
@@ -470,5 +478,220 @@ describe('inactive subnet policy compiler', () => {
         expect(actual).toBe(bypass ? undefined : ranked[0]?.id);
       }
     }
+  });
+});
+
+describe('regional policy proof', () => {
+  test.each([
+    '8.0.0.1/8',
+    '10.0.0.0/12',
+    '8.0.0.0/6',
+    '0.0.0.0/0',
+    '2001:db8::/32',
+    '1.2.3.4',
+    '8.8.8.0/024',
+  ])('rejects invalid or nonpublic original %s', (cidr) => {
+    expect(() => normalizeRegionalSnapshot('RU', [cidr])).toThrow(
+      'invalid_regional_snapshot'
+    );
+  });
+
+  test('pins numerically sorted unique originals, retaining nested and adjacent boundaries', () => {
+    const originals = [
+      '8.0.0.128/25',
+      '8.0.0.0/24',
+      '8.0.0.0/25',
+      '8.0.0.128/25',
+    ];
+    const normalized = normalizeRegionalSnapshot('AX', originals);
+    expect(normalized.prefixes).toEqual([
+      '8.0.0.0/24',
+      '8.0.0.0/25',
+      '8.0.0.128/25',
+    ]);
+    expect(normalized.addresses).toBe(256);
+    expect(
+      normalizeRegionalSnapshot('AX', [...originals].reverse()).digest
+    ).toBe(normalized.digest);
+    expect(normalizeRegionalSnapshot('AX', ['8.0.0.0/24']).digest).not.toBe(
+      normalized.digest
+    );
+    expect(() =>
+      indexRegionalSnapshots([{ ...normalized, digest: '0'.repeat(64) }])
+    ).toThrow('invalid_regional_snapshot');
+    expect(() => indexRegionalSnapshots([normalized, normalized])).toThrow(
+      'invalid_regional_snapshot'
+    );
+  });
+
+  test('rejects excess raw work or coverage even when duplicates or a compact set would hide it', () => {
+    expect(() =>
+      normalizeRegionalSnapshot('RU', Array(10001).fill('8.8.8.8/32'))
+    ).toThrow('budget_exceeded');
+    expect(() => normalizeRegionalSnapshot('RU', ['4.0.0.0/6'])).toThrow(
+      'budget_exceeded'
+    );
+  });
+
+  test('original specificity, exclusions and per-country provenance survive interval compression', () => {
+    const ru = normalizeRegionalSnapshot('RU', ['8.0.0.0/25', '8.0.0.128/25']);
+    const ax = normalizeRegionalSnapshot('AX', ['8.0.0.0/25']);
+    const regional = {
+      ...group(2, ['8.0.0.0/25'], [1], [20]),
+      destinationCountries: ['RU', 'AX'],
+      excludedIpv4Prefixes: ['8.0.0.4/32'],
+    };
+    const input = {
+      ...state([group(1, ['8.0.0.0/24'], [1], [30]), regional]),
+      regionalSnapshots: [ru, ax],
+    };
+    const cells = compileRoutingPolicy(input).programs[0]!.cells;
+    const match = (ipText: string) =>
+      cells.find((c) => c.start <= ip(ipText) && ip(ipText) < c.end);
+    expect(match('8.0.0.1')).toMatchObject({
+      groupId: 2,
+      specificity: 25,
+      origins: ['manual', 'AX', 'RU'],
+    });
+    expect(match('8.0.0.4')).toMatchObject({ groupId: 1, specificity: 24 });
+    expect(match('8.0.0.254')).toMatchObject({
+      groupId: 2,
+      specificity: 25,
+      origins: ['RU'],
+    });
+    const changed = {
+      ...input,
+      regionalSnapshots: [normalizeRegionalSnapshot('RU', ['8.0.0.0/24']), ax],
+    };
+    expect(failure(changed, 'equal_specificity').detail.groupIds).toEqual([
+      1, 2,
+    ]);
+  });
+
+  test('accepts inactive drafts without a snapshot, requires every enabled country', () => {
+    const configured = {
+      ...group(1, [], [1], [20]),
+      destinationCountries: ['AX'],
+    };
+    expect(() =>
+      compileRoutingPolicy(state([{ ...configured, enabled: false }]))
+    ).not.toThrow();
+    expect(
+      failure(state([configured]), 'regional_snapshot_unavailable').detail
+        .groupIds
+    ).toEqual([1]);
+    failure(
+      state([{ ...configured, destinationCountries: ['AX', 'AX'] }]),
+      'invalid_destination_country'
+    );
+  });
+});
+
+describe('regional connection tracking zones', () => {
+  const g = { ...group(1, [], [1], [20, 30]), destinationCountries: ['RU'] };
+  test('reserves both failover translations and retains identities across withdrawals', () => {
+    const zones = reserveRegionalZones(state([g]));
+    expect(zones.map((z) => z.translation).sort()).toEqual([
+      '10.1.0.1',
+      '10.2.0.1',
+    ]);
+    expect(reserveRegionalZones(state([]), zones)).toEqual(zones);
+    expect(
+      reserveRegionalZones(state([{ ...g, natEnabled: false }]), zones)
+    ).toHaveLength(3);
+    expect(() =>
+      reserveRegionalZones(state([]), [{ ...zones[0]!, id: 1 }])
+    ).toThrow('invalid_regional_zone');
+  });
+  test('rejects overlapping hooks and marks while admitting independent mark bits', async () => {
+    const mark = { meta: { key: 'mark' } };
+    const observe = (entry: unknown) =>
+      checkRegionalZones(
+        async (binary) =>
+          binary === 'nft' ? JSON.stringify({ nftables: [entry] }) : '',
+        [],
+        []
+      );
+    const assignment = (value: unknown) => ({
+      rule: {
+        family: 'inet',
+        table: 'custom',
+        expr: [{ mangle: { key: mark, value } }],
+      },
+    });
+    await expect(
+      observe(assignment({ '|': [mark, 1] }))
+    ).resolves.toBeUndefined();
+    await expect(observe(assignment({ '&': [mark, 0xffff] }))).rejects.toThrow(
+      'overlaps regional routing'
+    );
+    await expect(
+      observe({
+        chain: {
+          family: 'inet',
+          table: 'operator',
+          hook: 'prerouting',
+          prio: -149,
+        },
+      })
+    ).rejects.toThrow('priority conflicts');
+    await expect(
+      observe({
+        chain: { family: 'inet', table: 'operator', hook: 'forward', prio: 0 },
+      })
+    ).resolves.toBeUndefined();
+  });
+  test('refuses foreign rules and occupied zones without modifying tracked connections', async () => {
+    const zone = reserveRegionalZones(state([g]))[0]!;
+    const run = vi.fn(async (binary: string) =>
+      binary === 'nft'
+        ? '{"nftables":[]}'
+        : binary === 'conntrack'
+          ? 'occupied'
+          : ''
+    );
+    await expect(checkRegionalZones(run, [zone], [])).rejects.toThrow(
+      'occupied'
+    );
+    await expect(
+      checkRegionalZones(run, [zone], [zone])
+    ).resolves.toBeUndefined();
+    await expect(
+      checkRegionalZones(
+        async (binary) =>
+          binary === 'nft'
+            ? JSON.stringify({
+                nftables: [
+                  {
+                    rule: {
+                      family: 'ip',
+                      table: 'operator',
+                      expr: [
+                        {
+                          mangle: {
+                            key: { ct: { key: 'zone' } },
+                            value: zone.id,
+                          },
+                        },
+                      ],
+                    },
+                  },
+                ],
+              })
+            : '',
+        [zone],
+        [zone]
+      )
+    ).rejects.toThrow('ownership conflict');
+    await expect(
+      checkRegionalZones(
+        async (binary) =>
+          binary === 'nft'
+            ? '{"nftables":[]}'
+            : '-A PREROUTING -j CT --zone-orig mark',
+        [zone],
+        [zone]
+      )
+    ).rejects.toThrow('assignment conflict');
   });
 });

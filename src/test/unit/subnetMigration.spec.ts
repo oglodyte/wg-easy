@@ -14,7 +14,7 @@ const migrationsFolder = fileURLToPath(
 );
 
 describe('subnet contract migration', () => {
-  test.each(Array.from({ length: 12 }, (_, i) => i))(
+  test.each(Array.from({ length: 15 }, (_, i) => i))(
     'preserves supported start %s and paired old snapshot; rerun and constraints',
     async (index) => {
       const root = await fs.mkdtemp(
@@ -144,6 +144,23 @@ describe('subnet contract migration', () => {
           }
         }
         expect(
+          (
+            await database.raw.execute(
+              'SELECT country, desired_digest FROM regional_feed ORDER BY country'
+            )
+          ).rows
+        ).toEqual([
+          { country: 'AX', desired_digest: null },
+          { country: 'RU', desired_digest: null },
+        ]);
+        expect(
+          (
+            await database.raw.execute(
+              'SELECT count(*) AS n FROM routing_group_country'
+            )
+          ).rows
+        ).toEqual([{ n: 0 }]);
+        expect(
           (await database.raw.execute('PRAGMA foreign_key_check')).rows
         ).toEqual([]);
         expect(
@@ -231,81 +248,109 @@ describe('subnet contract migration', () => {
       }
     }
   );
-  test('mid-migration failure rolls back storage, indexes, settings and migration markers', async () => {
-    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'subnet-failure-'));
-    const database = createNodeSqliteDatabase(
-      path.join(root, 'data.db'),
-      schema
-    );
-    try {
-      const subset = path.join(root, 'subset');
-      await fs.mkdir(path.join(subset, 'meta'), { recursive: true });
-      const journal = JSON.parse(
-        await fs.readFile(
-          path.join(migrationsFolder, 'meta/_journal.json'),
-          'utf8'
-        )
+  test.each([12, 14, 15])(
+    'late failure in migration %s rolls back storage, indexes, settings and markers',
+    async (index) => {
+      const root = await fs.mkdtemp(path.join(os.tmpdir(), 'subnet-failure-'));
+      const database = createNodeSqliteDatabase(
+        path.join(root, 'data.db'),
+        schema
       );
-      journal.entries = journal.entries.filter(
-        (e: { idx: number }) => e.idx <= 12
-      );
-      for (const e of journal.entries)
-        await fs.copyFile(
-          path.join(migrationsFolder, `${e.tag}.sql`),
-          path.join(subset, `${e.tag}.sql`)
-        );
-      const current = journal.entries.at(-1);
-      await fs.writeFile(
-        path.join(subset, 'meta/_journal.json'),
-        JSON.stringify({ ...journal, entries: journal.entries.slice(0, -1) })
-      );
-      await database.migrate({ migrationsFolder: subset });
-      const before = (
-        await database.raw.execute('SELECT * FROM __drizzle_migrations')
-      ).rows;
-      const sql = await fs.readFile(
-        path.join(subset, `${current.tag}.sql`),
-        'utf8'
-      );
-      await fs.writeFile(
-        path.join(subset, `${current.tag}.sql`),
-        `${sql}--> statement-breakpoint\nSELECT * FROM injected_missing_table;`
-      );
-      await fs.writeFile(
-        path.join(subset, 'meta/_journal.json'),
-        JSON.stringify(journal)
-      );
-      expect(
-        await database.migrate({ migrationsFolder: subset }).then(
-          () => false,
-          () => true
-        )
-      ).toBe(true);
-      expect(
-        (
-          await database.raw.execute('PRAGMA table_info(general_table)')
-        ).rows.some((r) => r.name === 'routing_policy_version')
-      ).toBe(false);
-      expect(
-        (
-          await database.raw.execute(
-            'PRAGMA index_list(routing_group_members_table)'
+      try {
+        const subset = path.join(root, 'subset');
+        await fs.mkdir(path.join(subset, 'meta'), { recursive: true });
+        const journal = JSON.parse(
+          await fs.readFile(
+            path.join(migrationsFolder, 'meta/_journal.json'),
+            'utf8'
           )
-        ).rows.some(
-          (r) =>
-            r.name === 'routing_group_members_client_unique' && r.unique === 1
-        )
-      ).toBe(true);
-      expect(
-        (await database.raw.execute('SELECT * FROM __drizzle_migrations')).rows
-      ).toEqual(before);
-      expect(
-        (await database.raw.execute('PRAGMA foreign_key_check')).rows
-      ).toEqual([]);
-      await database.migrate({ migrationsFolder });
-    } finally {
-      await database.close();
-      await fs.rm(root, { recursive: true, force: true });
+        );
+        journal.entries = journal.entries.filter(
+          (e: { idx: number }) => e.idx <= index
+        );
+        for (const e of journal.entries)
+          await fs.copyFile(
+            path.join(migrationsFolder, `${e.tag}.sql`),
+            path.join(subset, `${e.tag}.sql`)
+          );
+        const current = journal.entries.at(-1);
+        await fs.writeFile(
+          path.join(subset, 'meta/_journal.json'),
+          JSON.stringify({ ...journal, entries: journal.entries.slice(0, -1) })
+        );
+        await database.migrate({ migrationsFolder: subset });
+        const before = (
+          await database.raw.execute('SELECT * FROM __drizzle_migrations')
+        ).rows;
+        const sql = await fs.readFile(
+          path.join(subset, `${current.tag}.sql`),
+          'utf8'
+        );
+        await fs.writeFile(
+          path.join(subset, `${current.tag}.sql`),
+          `${sql}--> statement-breakpoint\nSELECT * FROM injected_missing_table;`
+        );
+        await fs.writeFile(
+          path.join(subset, 'meta/_journal.json'),
+          JSON.stringify(journal)
+        );
+        expect(
+          await database.migrate({ migrationsFolder: subset }).then(
+            () => false,
+            () => true
+          )
+        ).toBe(true);
+        if (index === 15) {
+          await expect(
+            database.raw.execute(
+              "INSERT INTO regional_feed(country) VALUES ('FR')"
+            )
+          ).rejects.toThrow();
+          expect(
+            (
+              await database.raw.execute(
+                "SELECT count(*) AS n FROM sqlite_master WHERE type='trigger' AND name IN ('regional_snapshot_immutable','regional_snapshot_retained')"
+              )
+            ).rows
+          ).toEqual([{ n: 2 }]);
+        } else if (index === 14) {
+          expect(
+            (
+              await database.raw.execute(
+                "SELECT name FROM sqlite_master WHERE name LIKE 'regional_%' OR name='routing_group_country'"
+              )
+            ).rows
+          ).toEqual([]);
+        } else {
+          expect(
+            (
+              await database.raw.execute('PRAGMA table_info(general_table)')
+            ).rows.some((r) => r.name === 'routing_policy_version')
+          ).toBe(false);
+          expect(
+            (
+              await database.raw.execute(
+                'PRAGMA index_list(routing_group_members_table)'
+              )
+            ).rows.some(
+              (r) =>
+                r.name === 'routing_group_members_client_unique' &&
+                r.unique === 1
+            )
+          ).toBe(true);
+        }
+        expect(
+          (await database.raw.execute('SELECT * FROM __drizzle_migrations'))
+            .rows
+        ).toEqual(before);
+        expect(
+          (await database.raw.execute('PRAGMA foreign_key_check')).rows
+        ).toEqual([]);
+        await database.migrate({ migrationsFolder });
+      } finally {
+        await database.close();
+        await fs.rm(root, { recursive: true, force: true });
+      }
     }
-  });
+  );
 });
